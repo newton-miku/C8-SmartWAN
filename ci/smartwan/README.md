@@ -1,27 +1,46 @@
-# C8 的 SmartWAN 预设
+# C8 双线预设与离线验收
 
-从全新的 [SmartWAN v1.2.2-r3](https://github.com/gzq7657/smartwan/tree/325074622b99a6630e460ca12c0c1d109e7db53e) 源码构建。以下命令只操作构建工作区里的上游副本。
+此分支构建 **C8 定制 SmartWAN 与 LuCI 1.2.2-r4**。源代码锁定 [SmartWAN v1.2.2-r3](https://github.com/gzq7657/smartwan/tree/325074622b99a6630e460ca12c0c1d109e7db53e)。r4 是本分支的包版本。首轮固件提交 `0568892` 沿用 r3，不能直接导入这里的配置。升级官方包会覆盖定制功能。
+
+## 选线
+
+分流总开关默认关闭。启用后只选择从 `br-lan` 进入的公网 IPv4 新连接。路由器自身、其他入接口、已有非零包标记、Tailscale 出口、内网和 CGNAT 目标不参与选线。IPv6 由系统处理。
+
+| 健康状态 | 命中下载域名的 TCP | 其他流量，含游戏 UDP |
+| --- | --- | --- |
+| 两条可用 | 按连接随机加权，默认电信和移动各占一半 | 电信 |
+| 电信掉线或不可用 | 移动 | 移动 |
+| 移动掉线或不可用 | 电信 | 电信 |
+| 两条都不可用 | 主路由表 | 主路由表 |
+
+- 下载清单取自 [v2fly 的游戏平台下载域名](https://github.com/v2fly/domain-list-community/blob/master/data/category-game-platforms-download)，只覆盖部分 Steam 和 Epic 下载站点。客户端需要通过路由器的 dnsmasq-full 查询，MosDNS 可作为其上游。加密 DNS 绕行、缓存和未列出的 CDN 可能漏匹配，共享 IP 可能误匹配。移动线路会消耗流量。单个 TCP 连接只走一条线。
+- 双线各用 3 个 IPv4 ICMP 目标，每个每轮发 4 包。可达目标少于 2 个、丢包超过 20% 或平均延迟超过 300 ms，任一条件连续 3 轮就停止给该线分配新连接。质量恢复要求至少 2 个目标可达、丢包不高于 5%、平均延迟不高于 150 ms，连续 3 轮。不满足任一端阈值时中断连续计数。缺少设备或 IPv4 网关时直接判不可用。探测逐个目标执行，超时会延长切换时间。
+- 旧会话使用保留模式。公网地址变化可能需要重新连接。分流规则重新下发时，仅在健康状态变化且配置相同时尝试回填 dnsmasq 聚合集合，回填期间可能短暂漏匹配。手动更改域名规则后需重新解析。
+
+## 调整规则
+
+在 LuCI 的策略路由中，选择负载均衡作为目标并设置候选线路。留空沿用全局调度。独立池不受全局成员列表限制，优先采用池内可用的非备用线路。全局负载均衡开关关闭时回到主表。临时手动切线仅对含所选可用线路的池生效。
+
+| UCI 字段 | 用途 |
+| --- | --- |
+| `list members` | 每行一个线路名，按先后排列。策略名称可修改 |
+| `pool_mode` | `weighted` 按线路权重分配新连接，`failover` 按顺序选第一条可用线路 |
+| `offline_action` | `main` 交回系统主表，`block` 在候选全失效时阻断该策略新连接 |
+
+C8 使用高位掩码 `0x1f000000`，基址 `0x10000000`，步长 `0x01000000`。连接标记写入保留掩码以外的位。路由表从 100 开始，使用协议号 242 和本次登记记录核对归属。发现路由表被占用时拒绝下发。C8 只管理 IPv4 默认路由与对应的 fwmark 规则，未启用 OpenBox、代理出站和订阅服务器选路。OAF 仍作为独立 APK 待测，尚未支持按 AppID 选线。
+
+## 复现
+
+先在固件仓库根目录运行以下命令，可用本地固定版本归档替代网络下载。
 
 ```sh
-python3 ci/smartwan/prepare.py "$SMARTWAN_SRC"
-node ci/smartwan/verify.mjs "$SMARTWAN_SRC"
+python3 ci/config_only.py --archive source-v1.2.2-r3.tar.gz
 ```
 
-`prepare.py` 校验原始文件，替换 UCI 预设，保留五个上游 GEO 源，调整 `model.uc` 和 `nft.uc`，最后运行上游打包脚本并校验 `smartwand`。重复构建请使用干净的上游副本。固件工程另行放入 GEO 集合和首次发现标记。直接在 LuCI 更新官方 SmartWAN 包会覆盖这里的适配。
+`prepare.py` 校验源码指纹、应用 `c8.patch`，写入 `profile.uci` 和上游五个 GEO 源，重新生成并核验 `smartwand`。整机工作流另行写入 GEO 集合和首次发现标记。配置包只包含默认预设、说明和校验值，不含程序、固件或任何身份信息。
 
-## 第一次启动
+手动运行 **SmartWAN profile only** 并勾选 `linux_check` 可在临时 GitHub Linux Runner 上增加测试。构建和固件相同版本的 ucode 解释器，核对五种状态下实际生成的全量和增量规则。用隔离的网络命名空间验证两条模拟线路、UDP 和 TCP 包的选线及低位标记保留。测试不会访问 C8，也不能代替真实 PPPoE、蜂窝、DNS、尾网和现场恢复演练。
 
-SmartWAN 的 LuCI 界面和后台管理进程可以运行，分流总开关默认关闭。先确认电信 `wan2` 和蜂窝 `wan` 均可用，LAN 网桥为 `br-lan`，客户端 DNS 经过路由器的 dnsmasq-full。MosDNS 可以继续作为它的上游。确认 Tailscale 与原有 IPv6 前缀委派正常后，再安排分流测试。配置中没有 PPPoE 密码、Tailscale 身份或用户备份。
+## 上机前
 
-## 开启后的 IPv4 策略
-
-- `c8_download` 优先匹配部分 Steam、Epic 下载域名对应的 TCP 流量。[域名来源](https://github.com/v2fly/domain-list-community/blob/master/data/category-game-platforms-download)是下载站点清单。新连接在两条健康线路上按 1∶1 随机分配，会消耗移动流量。单条连接仍走一个出口。客户端绕开路由器 DNS、命中旧缓存或使用未列出的 CDN 时可能漏匹配，共用 CDN 地址也可能误匹配。
-- `c8_primary` 让其余 LAN 公网 IPv4 流量优先走电信，包括游戏 UDP。电信被判离线时，新连接交给可用线路。双线均不可用时交回系统主路由表。已有会话保留，切换公网地址后可能需要重连。
-- 双线各用三个 ICMP 目标，每个目标每轮四次。至少两个目标可达，丢包率超过 20% 或平均延迟超过默认 300 ms 会扣分。恢复要求丢包率不高于 5% 且延迟不高于默认 150 ms。延迟与丢包均由上游按多轮计分。应先确认三个目标在两条线上均稳定响应，再评估阈值。
-- 分流限于从 `br-lan` 进入的 IPv4。路由器自身、其他入接口、Tailscale 的标记和出口、内网及 CGNAT 目标保留系统选路。IPv6 继续遵循系统配置。与 OAF 同时使用仍有连接标记重叠风险。
-
-## 适配与验证边界
-
-`settings.c8_profile=1` 限制自动发现只认 wan 区的 `wan2` 和 `wan`。策略段名决定两个特例，请保留原名。下载策略引用 dnsmasq 实际填充的聚合集合 `d_c8_download_v4`，且使用 `goto sched`，避免调度结束后又被低优先级规则覆盖。电信优先策略在目标不可用时也使用 `goto sched`，避免继续命中尚未撤销的电信默认路由。
-
-`verify.mjs` 使用 Node 运行上游源码中兼容 JavaScript 的纯函数，模拟系统调用和 UCI 输入，检查五种线路状态、质量阈值、匹配顺序、标记和保护规则。实际 ucode、nftables 及双线表现仍需在具备恢复条件时验证。现场可核对 `nft list set inet smartwan d_c8_download_v4`、`nft list chain inet smartwan pre` 与 `nft list chain inet smartwan sched`，并用新连接确认出口。
+保留独立网络和现场救援通道。先单独确认管理口、蓝口与 `wan2` 的对应关系，核对 `wan` 和两条 IPv6 前缀，再在本地恢复凭据、MosDNS 规则及 Tailscale 身份。确认基本连通性和策略表号后再启用分流。现场观察 `nft list table inet smartwan`、`ip -4 rule show` 和下载域名集合里的地址，以新连接的实际出口为准。

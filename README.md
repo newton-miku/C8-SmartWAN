@@ -4,9 +4,15 @@
 
 **请勿直接在原厂 Manper 上强刷。** 构建目标为 `nradio,c8-668gl`，原系统可能报告 `HCMT7981-emmc`。先准备独立网络、完整备份及现场恢复手段，核对引导、分区和机型，在临时启动环境实测有线管理、蜂窝与回滚后再决定是否写入。切换固件时不要整体覆盖旧版 UCI。
 
+### 当前开发分支
+
+本分支使用 C8 定制 SmartWAN 与 LuCI **1.2.2-r4**。新增独立策略候选线路、按序主备和按连接加权两种调度，保留外部连接标记，出现路由表冲突时停止下发。上游三项通用修复分别对应 [定向清理](https://github.com/gzq7657/smartwan/pull/1)、[连续探测](https://github.com/gzq7657/smartwan/pull/2)、[首次命中即停止](https://github.com/gzq7657/smartwan/pull/3)。
+
+[隔离 Linux 测试](https://github.com/newton-miku/C8-SmartWAN/actions/runs/52314489444)在提交 587155b 通过。首次等权模拟中，64 个 TCP 下载连接分到两侧的数量分别为 34 和 30。模拟断线及恢复时，UDP 依次选择主线、备用和主线。测试使用模拟设备、预填域名集合与线路状态，未测 C8、实际运营商线路和 OAF 共存。[首轮固件构建](https://github.com/newton-miku/C8-SmartWAN/actions/runs/52295933795)使用较早的 0568892，不含这里的 r4 改动。
+
 ### GitHub Actions
 
-**只改分流规则**时，编辑 [profile.uci](ci/smartwan/profile.uci)，手动运行 **SmartWAN profile only**。它会模拟 5 种线路状态，生成含 `smartwan.uci`、校验值和说明的 ZIP，跳过整机编译。本地有 Python 3.12+、Node.js 和固定版本源码包时，可离线运行 `python ci/config_only.py --archive source-v1.2.2-r3.tar.gz`，结果在 `artifacts/`。该包仅适用于本项目定制的 SmartWAN，预设默认关闭，直接覆盖会丢失已有规则。
+**只改分流规则**时，编辑 [profile.uci](ci/smartwan/profile.uci)，手动运行 **SmartWAN profile only**。它会模拟 5 种线路状态，生成含 `smartwan.uci`、校验值和说明的 ZIP，跳过整机编译。勾选 linux_check 可附加真实 ucode、路由和 nftables 的隔离测试。本地有 Python 3.12+、Git、Node.js 和固定版本源码包时，可离线运行 `python ci/config_only.py --archive source-v1.2.2-r3.tar.gz`，结果在 `artifacts/`。该包仅适用于本项目定制的 SmartWAN 和 LuCI 1.2.2-r4，预设默认关闭，直接覆盖会丢失已有规则。
 
 **修改内核、硬件补丁或内置软件**时，在 Actions → C8 SmartWAN → Run workflow 手动启动整机编译。构建产物保留 14 天、诊断保留 7 天。两个工作流都不会发布 Release、访问路由器或读取个人凭据。
 
