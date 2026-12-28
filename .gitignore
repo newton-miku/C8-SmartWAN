@@ -35,3 +35,19 @@ id_ed25519*
 # Python 缓存
 __pycache__/
 *.pyc
+
+# Work trees, reports and device-specific data stay outside the build.
+openwrt/
+artifacts/
+logs/
+*.state
+*.tar.gz
+*.tgz
+*.apk
+*.zip
+files/etc/config/network
+files/etc/config/wireless
+files/etc/tailscale/
+files/etc/mosdns/
+files/etc/shadow
+files/etc/dropbear/

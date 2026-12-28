@@ -1,0 +1,68 @@
+{
+  "version": 1,
+  "updated": "2026-12-28T11:52:48Z",
+  "updated_ts": 1798458768,
+  "sources": 5,
+  "sets": {
+    "cn_v4": {
+      "file": "cn_v4.nft",
+      "family": 4,
+      "elements": 4109,
+      "bytes": 68114
+    },
+    "cn_v6": {
+      "file": "cn_v6.nft",
+      "family": 6,
+      "elements": 1289,
+      "bytes": 24142
+    },
+    "isp_telecom_v4": {
+      "file": "isp_telecom_v4.nft",
+      "family": 4,
+      "elements": 2582,
+      "bytes": 43125
+    },
+    "isp_telecom_v6": {
+      "file": "isp_telecom_v6.nft",
+      "family": 6,
+      "elements": 429,
+      "bytes": 8317
+    },
+    "isp_unicom_v4": {
+      "file": "isp_unicom_v4.nft",
+      "family": 4,
+      "elements": 1833,
+      "bytes": 30753
+    },
+    "isp_unicom_v6": {
+      "file": "isp_unicom_v6.nft",
+      "family": 6,
+      "elements": 719,
+      "bytes": 13695
+    },
+    "isp_mobile_v4": {
+      "file": "isp_mobile_v4.nft",
+      "family": 4,
+      "elements": 1036,
+      "bytes": 17491
+    },
+    "isp_mobile_v6": {
+      "file": "isp_mobile_v6.nft",
+      "family": 6,
+      "elements": 159,
+      "bytes": 3067
+    },
+    "isp_cernet_v4": {
+      "file": "isp_cernet_v4.nft",
+      "family": 4,
+      "elements": 84,
+      "bytes": 1377
+    },
+    "isp_cernet_v6": {
+      "file": "isp_cernet_v6.nft",
+      "family": 6,
+      "elements": 124,
+      "bytes": 2236
+    }
+  }
+}

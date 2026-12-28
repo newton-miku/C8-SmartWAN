@@ -1,6 +1,6 @@
 
 config sim 'sim'
-	option enabled '1'
+	option enabled '0'
 	# SIM 槽位: 6=外置反面 0=外置正面 1=内置SIM1 2=内置SIM2
 	option slot '0'
 
@@ -10,5 +10,5 @@ config eth 'eth'
 	#       全网只有 C8 一层 NAT（推荐；模块设置存于模组 NVM，掉电保存）
 	#   1 = 传统路由：模块自己拨号并 NAT，下挂设备拿 192.168.8.x，两层 NAT
 	option mode '3'
-	# 是否开启模组自动拨号（AT^SETAUTODIAL），一般保持开启
-	option enabled '1'
+	# 首次启动保留模组当前模式，不下发自动重设命令
+	option enabled '0'

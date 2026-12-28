@@ -1,0 +1,6 @@
+#!/bin/sh
+# 首次安装先恢复原 Tailscale 身份。SmartWAN 保留 LuCI 后端，选路总开关关闭。
+for service in tailscale openbox-detach-iface; do
+	[ ! -x "/etc/init.d/$service" ] || "/etc/init.d/$service" disable
+done
+exit 0

@@ -1,4 +1,35 @@
-# immortalwrt-c8-fw — NRadio C8（WT9104 / C8-688）5G CPE 固件
+# C8-688  ·  SmartWAN 测试固件
+
+基于 [nexw/immortalwrt-c8-fw 2026.10.06-0035](https://github.com/nexw/immortalwrt-c8-fw/tree/e1c20321e35e38af58feb621f74d1c8c73bc4e8c) 和 ImmortalWrt 25.12.2。目标为 NRadio WT9104（MT7981、eMMC、MT5700M-CN）。仅用于离线编译与迁移验证。
+
+**请勿直接在原厂 Manper 上强刷。** 构建目标为 `nradio,c8-668gl`，原系统可能报告 `HCMT7981-emmc`。先准备独立网络、完整备份及现场恢复手段，核对引导、分区和机型，在临时启动环境实测有线管理、蜂窝与回滚后再决定是否写入。切换固件时不要整体覆盖旧版 UCI。
+
+### GitHub Actions
+
+在 Actions → C8 SmartWAN → Run workflow 手动启动。只有工作流调度可以触发。默认编译整机，保留构建产物 14 天、诊断 7 天。不会发布 Release、访问路由器或读取个人凭据。
+
+| 选项 | 默认 | 作用 |
+| --- | --- | --- |
+| with_oaf | 开 | 随同一内核编译 OAF 等离线 APK，放入 offline 目录，保持镜像内无 OAF |
+| check_only | 关 | 开启后仅验证源码、机型补丁、SmartWAN 预设和依赖解析 |
+
+成功产物包含 sysupgrade、initramfs、manifest、软件源及 SHA256SUMS。解压后在 Linux 产物目录运行 `sha256sum -c SHA256SUMS`。脚本会核验设备、架构、128 MiB 上限、清单和关键版本。产物检查通过只证明出包符合预期。
+
+### 默认行为和恢复次序
+
+1. 有线管理使用 lan1–3 及原上游 LAN 地址。lan4（蓝口，待现场核线）独立留给 wan2，PPPoE 自动拨号关闭。移动使用 eth1 上的 wan。首启关闭 MT5700 自动换卡和网络模式改写。核实实物接线、防火墙 wan 区和模组状态后，在本地恢复拨号凭据，再开启自动拨号。两条上游请求 IPv6 前缀委派，LAN 发布 /64。
+2. [MosDNS](https://github.com/sbwml/luci-app-mosdns/tree/v5.3.4-r15) 5.3.4-r15 与其 LuCI 一起构建。先恢复自定义规则、数据与配置，验证 5335 可用后再切换 dnsmasq 的上游。
+3. Tailscale 使用经 SHA-256 校验的官方 ARM64 1.104.1，保留固定 feed 的 procd 服务、TUN 和管理页面。先在本机恢复受保护的节点状态到配置指定位置，核对权限、子网声明和防火墙再开机自启，避免同一身份在两台设备上同时运行。
+4. [SmartWAN 预设与测试边界](ci/smartwan/README.md) 说明了 IPv4 电信优先、部分 Steam/Epic 下载双线、高丢包切换条件。固件自带 5 组双栈 GEO 快照，源自 [china-operator-ip](https://github.com/gaoyifan/china-operator-ip/tree/ip-lists)。SmartWAN 分流开关和 OpenBox 默认关闭，确认基础网络后再测试。IPv6 保留系统路由。
+5. [OAF 固定版本](https://github.com/destan19/OpenAppFilter/tree/569f93bfd56afc3ae8c21f13fc973926ff6629a5) 会自动加载内核模块，占用连接标记。仅供单独评估，勿与 SmartWAN 一起启用。本版没有按 OAF AppID 选线。浏览器 DoH、缓存、共享 CDN 或未列域名可影响下载识别。
+
+不要把 PPPoE 凭据、备份、Tailscale 身份或 Wi-Fi 密钥提交到仓库或放进 Actions。只在本地恢复到目标设备。
+
+---
+
+以下保留 nexw 原始说明用于核对硬件和来源。其刷机方法、Release、单 WAN、IPv6 中继及模组初始值不适用于本分支。
+
+## 上游 README 存档（仅对应原版 nexw 固件）
 
 为 **NRadio C8** 配置并构建 [ImmortalWrt](https://github.com/immortalwrt/immortalwrt) 固件。
 本仓库保存构建所需的一切：构建配置（`.config`）、机型补丁（`patches/`）、

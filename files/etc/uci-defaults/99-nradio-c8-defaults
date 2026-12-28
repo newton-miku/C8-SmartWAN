@@ -1,37 +1,18 @@
 #!/bin/sh
 # NRadio C8 (WT9104 / C8-688) 首次启动默认值
 #
-# IPv6 说明：MT5700M 在 IP 直通（/etc/config/mt5700 mode=3）下只把运营商的 /64
-# 通过 RA 交给下挂口，**不提供 DHCPv6-PD**。所以 LAN 不能靠前缀委派拿公网 v6，
-# 改用 odhcpd 的 RA/NDP 中继（relay）：客户端直接使用上游 2409:…/64，NDP 由
-# odhcpd 代理，端到端可达。
-#
-# 注意：`uci batch` 中任一条命令失败会**静默中断后续所有命令**（返回码仍为 0），
-# 因此把可能失败的操作（delete 不存在的项）放到 batch 外单独执行。
-
-# relay 模式下用不到 server 专属项，存在则删掉；不存在时 uci -q delete 会被忽略
-uci -q delete dhcp.lan.ra_management
-uci -q delete dhcp.lan.ra_default
-
+# C8 双 WAN 默认允许上游委派前缀，LAN 发布 /64。不要把移动网的 RA 直接中继到 LAN。
 uci -q batch <<-EOF
 	set system.@system[0].hostname='C8'
 	set system.@system[0].timezone='CST-8'
 	set system.@system[0].zonename='Asia/Shanghai'
 	set network.lan.ipaddr='192.168.66.1'
 	set network.lan.netmask='255.255.255.0'
-	set network.lan.delegate='0'
+	set network.lan.ip6assign='64'
 	set dhcp.lan.leasetime='12h'
-	# ---- IPv6：odhcpd RA/NDP 中继 ----
-	# 上游 eth1（wan/wan6）作为 relay master
-	set dhcp.wan.master='1'
-	set dhcp.wan.ra='relay'
-	set dhcp.wan.dhcpv6='relay'
-	set dhcp.wan.ndp='relay'
-	# 下游 br-lan 做 relay
-	set dhcp.lan.ra='relay'
-	set dhcp.lan.dhcpv6='relay'
-	set dhcp.lan.ndp='relay'
-	# 客户端有真实公网 v6，不再屏蔽 AAAA
+	set dhcp.lan.ra='server'
+	set dhcp.lan.dhcpv6='server'
+	set dhcp.lan.ndp='disabled'
 	set dhcp.@dnsmasq[0].filter_aaaa='0'
 	# 固定中文界面（default-settings 默认是 auto，跟随浏览器）
 	set luci.main.lang='zh_cn'
@@ -41,13 +22,38 @@ uci -q batch <<-EOF
 	commit luci
 EOF
 
-# RDNSS：中继会把上游模组的 RDNSS（链路本地 fe80::…，LAN 不可达）一起转发，
-# 这里显式改成路由器自己（dnsmasq 在 br-lan 的 ULA 上监听），否则 LAN 客户端
-# 的 IPv6 DNS 会解析失败。ula_prefix 由 config_generate 在 preinit 生成，此处可用。
-ula_prefix="$(uci -q get network.globals.ula_prefix)"
-if [ -n "$ula_prefix" ]; then
-	uci -q set dhcp.lan.dns="${ula_prefix%%/*}1"
-	uci -q commit dhcp
+# lan4 已在 02_network 中从 LAN 桥剥离。无凭据时不拨号。
+# 已有配置优先，尤其保留已恢复的 PPPoE 账号与口令。
+if ! uci -q get network.wan2 >/dev/null; then
+	uci -q batch <<-'EOF'
+		set network.wan2=interface
+		set network.wan2.device='lan4'
+		set network.wan2.proto='pppoe'
+		set network.wan2.auto='0'
+		set network.wan2.ipv6='auto'
+		set network.wan2.metric='5'
+		commit network
+	EOF
+	uci -q get network.wan >/dev/null && uci -q set network.wan.metric='10'
+	if uci -q get network.wan6 >/dev/null; then
+		uci -q set network.wan6.reqprefix='auto'
+		uci -q set network.wan6.metric='10'
+	fi
+	uci -q commit network
+	. /lib/functions.sh
+	c8_attach_wan() {
+		local zone="$1" name networks
+		config_get name "$zone" name
+		[ "$name" = wan ] || return 0
+		config_get networks "$zone" network
+		case " $networks " in
+			*" wan2 "*) return 0 ;;
+		esac
+		uci -q add_list "firewall.$zone.network=wan2"
+	}
+	config_load firewall
+	config_foreach c8_attach_wan zone
+	uci -q commit firewall
 fi
 
 # ---- 无线调优 ----
