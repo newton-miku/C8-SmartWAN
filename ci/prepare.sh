@@ -63,7 +63,22 @@ rm -f tmp/.packageinfo tmp/.config-package.in tmp/.targetinfo tmp/.config-target
 cp -a "$root/files" .
 cp "$root/.config" .
 python3 "$root/ci/check.py" configure "$ow"
+if [[ ${HOST_BPF:-false} == true ]]; then
+    bash "$root/ci/host-bpf.sh" .config
+fi
+use_host=false
+if grep -qx CONFIG_BPF_TOOLCHAIN_HOST=y .config; then use_host=true; fi
 make defconfig
+if [[ $use_host == true ]]; then
+    grep -qx CONFIG_BPF_TOOLCHAIN_HOST=y .config
+    grep -qx CONFIG_USE_LLVM_HOST=y .config
+    grep -qx 'CONFIG_BPF_TOOLCHAIN_HOST_PATH="/usr/lib/llvm-18"' .config
+    if grep -Exq 'CONFIG_(USE_LLVM_BUILD|BUILD_ALL_HOST_TOOLS|BPF_TOOLCHAIN_BUILD_LLVM)=y' .config; then
+        echo "::error::Unexpected LLVM source build"
+        exit 1
+    fi
+    /usr/lib/llvm-18/bin/clang --version >> "$work/sources.txt"
+fi
 python3 "$root/ci/check.py" resolved "$ow"
 cp .config "$work/resolved.config"
 ./scripts/diffconfig.sh > "$work/diffconfig"

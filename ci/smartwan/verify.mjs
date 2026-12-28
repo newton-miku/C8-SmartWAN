@@ -31,7 +31,7 @@ assert.equal(+s.mark_mask & 0xff0000, 0);
 assert.equal(config.geo.source.length, 5);
 const lib = vm.createContext({
     type: v => Array.isArray(v) ? 'array' : v == null ? 'null' : typeof v,
-    length: v => v.length, int: Number, sprintf: format, shf_is_num: Number.isFinite,
+    length: v => v.length, int: v => Math.trunc(+v), sprintf: format, shf_is_num: Number.isFinite,
     substr: (s, i, n) => s.slice(i, i + n),
     sw__push: (a, v) => a.push(v), sw__join: (a, sep) => a.join(sep),
     sw__obj: v => v || {}, sw__trim: v => v.trim(), sw__lc: v => v.toLowerCase(),
@@ -48,7 +48,7 @@ for (const [file, names] of Object.entries({
     common: 'sw__state_of',
     health: 'shf_verdict',
     model: 'sw__model_fw_nets sw_model_effective sw_model_policy_targets sw__model_resolve_target sw__sort_by_priority sw_model_geo_split',
-    nft: 'sw__nft_setbase sw__nft_devset sw__nft_mask_expr sw__nft_comment sw__nft_target_stmts sw__nft_policy_lines sw__nft_protect_lines sw__nft_chain_lines sw__nft_sched_lines sw__nft_weight_lines sw__nft_weight_plan sw__nft_map_literal',
+    nft: 'sw__nft_setbase sw__nft_devset sw__nft_mask_expr sw__nft_comment sw__nft_target_stmts sw__nft_policy_lines sw__nft_protect_lines sw__nft_chain_lines sw__nft_sched_lines sw__nft_weight_lines sw__nft_weight_plan sw__nft_gcd sw__nft_map_literal',
 })) {
     const body = read('usr/share/smartwan/' + file + '.uc');
     for (const name of names.split(' ')) {
@@ -69,10 +69,20 @@ for (const [i, line] of ifaces.entries()) {
     assert.equal(line.track.length, 3);
     assert.equal(line.quality_check, '1');
     const verdict = loss => lib.shf_verdict(line, {ok_count: 3, loss, rtt_avg: 40}).verdict;
-    assert.equal(verdict(21), 'fail');
-    assert.equal(verdict(20), 'hold');
-    assert.equal(verdict(5), 'success');
+    for (const key of ['loss_fail', 'loss_recover', 'weight'])
+        assert.match(line[key], /^\d+$/, `${line.name}: invalid ${key}`);
+    const high = +line.loss_fail, low = +line.loss_recover;
+    assert.ok(high < 100 && low < high, 'Expected 0 <= loss_recover < loss_fail < 100');
+    assert.ok(+line.weight >= 1 && +line.weight <= 100, 'Expected weight between 1 and 100');
+    assert.equal(verdict(high + 1), 'fail');
+    assert.equal(verdict(high), 'hold');
+    assert.equal(verdict(low), 'success');
 }
+assert.deepEqual(ifaces.map(iface => iface.name), ['wan2', 'wan']);
+assert.ok(Array.isArray(config.c8_download.dst_domain) && config.c8_download.dst_domain.length > 0);
+for (const value of config.c8_download.dst_domain)
+    assert.ok(value.length <= 253 && value.includes('.') && !/^[\d.]+$/.test(value) && value.split('.').every(
+        label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)), 'Invalid domain');
 const m = {
     ...config, settings: {...s, enabled: true, c8_profile: true}, ifaces, byName: config,
     policies: Object.values(config).filter(v => v.section === 'policy'),
@@ -83,12 +93,12 @@ const ctx = {
     policies: lib.sw_model_policy_targets(m), maskstr: s.mark_mask, opts: {},
     ipv6: false, reserved_marks: [], fakeip: [], respect_foreign_mark: true,
 };
-for (const [a, b, sched] of [
-    ['online', 'online', /numgen random mod 2 map .*0x1000000.*0x1001000/],
-    ['offline', 'online', /meta mark set 0x1001000 /],
-    ['disabled', 'online', /meta mark set 0x1001000 /],
-    ['online', 'offline', /meta mark set 0x1000000 /],
-    ['offline', 'offline', /^return$/],
+for (const [a, b] of [
+    ['online', 'online'],
+    ['offline', 'online'],
+    ['disabled', 'online'],
+    ['online', 'offline'],
+    ['offline', 'offline'],
 ]) {
     ctx.eff = lib.sw_model_effective(m, {wan2: {state: a}, wan: {state: b}});
     const pre = lib.sw__nft_chain_lines(ctx, 'pre');
@@ -97,7 +107,15 @@ for (const [a, b, sched] of [
     assert.ok(download >= 0 && primary > download);
     assert.match(pre[download], /@d_c8_download_v4 meta l4proto tcp .*goto sched/);
     assert.match(pre[primary], a === 'online' ? /meta mark set 0x1000000 / : /goto sched/);
-    assert.match(lib.sw__nft_sched_lines(ctx).join('\n'), sched);
+    const rules = lib.sw__nft_sched_lines(ctx).join('\n');
+    // A single healthy line with weight > 1 can still produce a multi-slot map.
+    const active = ifaces.filter((_, i) => [a, b][i] === 'online');
+    const plan = lib.sw__nft_weight_plan(active);
+    const marks = active.flatMap((line, i) => Array(plan.counts[i]).fill(lib.sw_hexstr(line.mark)));
+    const slots = marks.map((mark, i) => `${i} : ${mark}`).join(', ');
+    const target = plan.mod === 1 ? marks[0] : `numgen random mod ${plan.mod} map { ${slots} }`;
+    assert.equal(rules, active.length
+        ? `meta nfproto ipv4 meta mark set ${target} ct mark set meta mark return` : 'return');
     assert.equal(lib.sw__nft_chain_lines(ctx, 'out').join('\n'), 'return');
     assert.match(pre.join('\n'), /iifname != "br-lan" return[^]*tailscale0[^]*meta mark set ct mark/);
 }

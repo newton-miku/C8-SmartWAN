@@ -1,0 +1,23 @@
+name: SmartWAN profile only
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  profile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Validate preset and assemble a configuration-only archive
+        run: python3 ci/config_only.py --out "$RUNNER_TEMP/profiles"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: SmartWAN-profile-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/profiles/C8-SmartWAN-profile-*.zip
+          if-no-files-found: error
+          retention-days: 14

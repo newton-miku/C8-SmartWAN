@@ -6,12 +6,17 @@
 
 ### GitHub Actions
 
-在 Actions → C8 SmartWAN → Run workflow 手动启动。只有工作流调度可以触发。默认编译整机，保留构建产物 14 天、诊断 7 天。不会发布 Release、访问路由器或读取个人凭据。
+**只改分流规则**时，编辑 [profile.uci](ci/smartwan/profile.uci)，手动运行 **SmartWAN profile only**。它会模拟 5 种线路状态，生成含 `smartwan.uci`、校验值和说明的 ZIP，跳过整机编译。本地有 Python 3.12+、Node.js 和固定版本源码包时，可离线运行 `python ci/config_only.py --archive source-v1.2.2-r3.tar.gz`，结果在 `artifacts/`。该包仅适用于本项目定制的 SmartWAN，预设默认关闭，直接覆盖会丢失已有规则。
+
+**修改内核、硬件补丁或内置软件**时，在 Actions → C8 SmartWAN → Run workflow 手动启动整机编译。构建产物保留 14 天、诊断保留 7 天。两个工作流都不会发布 Release、访问路由器或读取个人凭据。
 
 | 选项 | 默认 | 作用 |
 | --- | --- | --- |
 | with_oaf | 开 | 随同一内核编译 OAF 等离线 APK，放入 offline 目录，保持镜像内无 OAF |
+| host_bpf | 开 | 探测通过后用编译机的 LLVM 18 构建 eBPF，省去自编 LLVM。探测失败或关闭此项时使用源码编译。ARM64 交叉工具链保持原样 |
 | check_only | 关 | 开启后仅验证源码、机型补丁、SmartWAN 预设和依赖解析 |
+
+整机编译按 `nproc` 设定 `make -j` 并行数。`build.log` 记录并行数、实际耗时、用户态和内核态 CPU 用时。即使编译失败，工作流也会尝试保存下载缓存和最多 3 GB 的 ccache，供后续构建复用。实际命中情况见 `cache.log`。
 
 成功产物包含 sysupgrade、initramfs、manifest、软件源及 SHA256SUMS。解压后在 Linux 产物目录运行 `sha256sum -c SHA256SUMS`。脚本会核验设备、架构、128 MiB 上限、清单和关键版本。产物检查通过只证明出包符合预期。
 
