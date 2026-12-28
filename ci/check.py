@@ -75,7 +75,9 @@ def export(tree, oaf):
     packages = {line.split(' - ')[0]: line.partition(' - ')[2] for line in manifest.read_text().splitlines()}
     require(set(REQUIRED) <= packages.keys(), 'Missing from manifest: ' + str(set(REQUIRED) - packages.keys()))
     require(not (packages.keys() & (REJECT | set(OPTIONAL))), 'Conflict in image manifest')
-    for pkg, version in {'smartwan': '1.2.2-r3', 'mosdns': '5.3.4-r15', 'tailscale': '1.104.1-r1'}.items():
+    versions = {'smartwan': '1.2.2-r4', 'luci-app-smartwan': '1.2.2-r4',
+                'mosdns': '5.3.4-r15', 'tailscale': '1.104.1-r1'}
+    for pkg, version in versions.items():
         require(packages[pkg] == version, f'{pkg} version mismatch: {packages[pkg]}')
     image = target / (PREFIX + '-squashfs-sysupgrade.bin')
     ram = target / (PREFIX + '-initramfs-kernel.bin')

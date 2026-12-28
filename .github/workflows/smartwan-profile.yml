@@ -1,6 +1,11 @@
 name: SmartWAN profile only
 on:
   workflow_dispatch:
+    inputs:
+      linux_check:
+        description: 'Also test with native ucode and Linux network namespaces'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -8,13 +13,18 @@ permissions:
 jobs:
   profile:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - name: Validate preset and assemble a configuration-only archive
-        run: python3 ci/config_only.py --out "$RUNNER_TEMP/profiles"
+        env:
+          LINUX_CHECK: ${{ inputs.linux_check }}
+        run: |
+          args=()
+          if [[ "$LINUX_CHECK" == true ]]; then args+=(--linux-check); fi
+          python3 ci/config_only.py --out "$RUNNER_TEMP/profiles" "${args[@]}"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: SmartWAN-profile-${{ github.run_id }}-${{ github.run_attempt }}

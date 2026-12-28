@@ -1,0 +1,2795 @@
+diff --git a/docs/design-v2.md b/docs/design-v2.md
+index 9f5a9627f38da87fbb9d243e3da087a30cff1e78..785bb01bfacc5f6c66c97dcbe183aa032fb7ece1 100644
+--- a/docs/design-v2.md
++++ b/docs/design-v2.md
+@@ -207,7 +207,8 @@ chain sched {                      # 无 hook，仅被 pre/out 跳转
+ }
+ ```
+
+-- `pre` / `out` 的默认分支改为 `jump sched`。
++- 在 `settings.mode=router` 下，显式 `target=balance` 策略用 `goto sched`，调度结束后跳过同一链中的后续策略。`pre` / `out` 链尾的默认分支仍用 `jump sched`。
++- 当 `settings.default_target=main`、`balance.enabled=0` 或没有可用线路时，`sched` 直接返回。已命中的 `balance` 策略同样停止匹配，不再为该包选线。
+ - **健康状态变化**：只 `flush chain inet smartwan sched` 再用 `nft -f` 追加新规则（毫秒级，不触碰 GEO 大集合）。
+ - **配置变化 / GEO 更新**：全量 `nft -f ruleset.nft`（含 include）。
+
+@@ -342,7 +343,7 @@ CLI 追加：`smartwan geo status|update|reload`、`smartwan audit`、`smartwan
+ | D5 | `settings.mode=failover` 下 `balance.mode=operator` 的语义 | **明示不生效**：failover 不生成 GEO 分流、不做运营商优先；写在 `split.js` 说明、README、config-reference、deploy | 文档 + UI |
+ | D6 | 探测同步阻塞 uloop | **接受**，但约束参数：每 tick 只探 1 条线路，建议 `timeout ≤ 3`、`count ≤ 2`；写入 deploy/troubleshooting | 文档 |
+
+-> 说明：D1 的降级语义是「走主路由表（直连）」。若更希望「回落默认调度」，把降级动作从 `return` 改成 `jump sched return` 即可（`nft.uc` 一行）。
++> 说明：D1 的降级语义是「走主路由表（直连）」。具体线路离线时保持 `return`。
+ ---
+
+ ## 9. 与 Open-Box 共存（liandu2024/Open-Box，2026-12 核实的实现事实）
+@@ -480,7 +481,7 @@ Error: Statement after terminal statement has no effect
+
+ **原因**：生成的是 `jump sched` 后面再跟 `return`。
+
+-**约定**：`jump` / `return` / `drop` / `accept` 之后不要再 push 语句。
++**约定**：`jump` / `goto` / `return` / `drop` / `accept` 之后不要再 push 语句。`jump` 只终结本条规则，目标链返回后会从下一条规则继续匹配。
+
+ ### 11.3 策略的地址族必选二选一，不支持「双栈」
+
+@@ -708,7 +709,7 @@ nft 链按策略 `priority` 升序匹配，**命中即停**；未命中走 `defa
+ | target | 走线 | 说明 |
+ |---|---|---|
+ | 具体线路（wan1 等） | 固定打该线路 mark → 线路表 | `family` 限定 v4/v6；`both` 指向单栈线路自动剔除不兼容族 |
+-| balance | `jump sched` → 按族随机/加权 | v4 只调度 v4 线路、v6 只调度 v6 线路（分族已修） |
++| balance | `router` 模式用 `goto sched`，`failover` 模式内联选线 | 调度条件见 §3.2，命中后不再匹配后续策略 |
+ | main | `return` | 走主路由表 |
+ | block | `drop` | 丢弃 |
+ | proxy | 交给代理插件 | 打 `proxy_mark` 或直接 return |
+diff --git a/luci-app-smartwan/Makefile b/luci-app-smartwan/Makefile
+index 7b3099c47df1e8835b3e1b14da99ee2273b3776e..12d5201a634c83d2095d898581a0fdc6e23a8e67 100644
+--- a/luci-app-smartwan/Makefile
++++ b/luci-app-smartwan/Makefile
+@@ -31,7 +31,7 @@ include $(TOPDIR)/rules.mk
+
+ PKG_NAME:=luci-app-smartwan
+ PKG_VERSION:=1.2.2
+-PKG_RELEASE:=3
++PKG_RELEASE:=4
+
+ PKG_LICENSE:=GPL-2.0
+ # 占位，请替换为实际维护者
+diff --git a/luci-app-smartwan/htdocs/luci-static/resources/view/smartwan/balance.js b/luci-app-smartwan/htdocs/luci-static/resources/view/smartwan/balance.js
+index d1e928fdba736d103a76f52d924f7bf3f76e6ead..741c832cc4192c9d76c41cac79c3757430a00796 100644
+--- a/luci-app-smartwan/htdocs/luci-static/resources/view/smartwan/balance.js
++++ b/luci-app-smartwan/htdocs/luci-static/resources/view/smartwan/balance.js
+@@ -48,7 +48,7 @@ function safeApply() {
+  * smartwan 负载均衡页：编辑 uci /etc/config/smartwan 中的 config balance 'balance'
+  *
+  * 字段与 docs/design.md 3.3 一一对应：
+- *   enabled / mode(weighted|failover|hash) / members / sticky
++ *   enabled / mode(weighted|failover|hash) / members
+  */
+
+ var callReconfigure = rpc.declare({
+@@ -99,6 +99,7 @@ return view.extend({
+
+ 	render: function() {
+ 		var m, s, o;
++		var c8 = uci.get('smartwan', 'settings', 'c8_profile') === '1';
+
+ 		m = new form.Map('smartwan', _('负载均衡'),
+ 			_('未命中任何策略的流量按此处配置在多条线路之间分配。加权随机只作用于新建连接，已建立会话由 conntrack 标记保持不变。'));
+@@ -107,7 +108,8 @@ return view.extend({
+ 		s.anonymous = true;
+
+ 		o = s.option(form.Flag, 'enabled', _('启用负载均衡'),
+-			_('关闭后未命中策略的流量按「全局设置 → 未命中策略时的动作」处理。'));
++			c8 ? _('关闭后全局调度和策略的候选线路都将停用。')
++			   : _('关闭后未命中策略的流量按「全局设置 → 未命中策略时的动作」处理。'));
+ 		o.default = o.enabled;
+ 		o.rmempty = false;
+
+@@ -136,17 +138,13 @@ return view.extend({
+ 		o.placeholder = _('全部启用线路');
+
+ 		uci.sections('smartwan', 'interface', function(section, name) {
++			if (c8 && section.family === 'ipv6')
++				return;
+ 			var label = section.label || name;
+
+ 			o.value(name, '%s (%s)'.format(label, name));
+ 		});
+
+-		o = s.option(form.Value, 'sticky', _('会话保持时间（秒）'),
+-			_('0 表示跟随「全局设置」中的会话保持时间。仅作为 UDP 类会话的保持提示。'));
+-		o.datatype = 'uinteger';
+-		o.default = '0';
+-		o.placeholder = '0';
+-
+ 		this.map = m;
+
+ 		return m.render();
+diff --git a/luci-app-smartwan/htdocs/luci-static/resources/view/smartwan/interfaces.js b/luci-app-smartwan/htdocs/luci-static/resources/view/smartwan/interfaces.js
+index ad78ac47c76fa8c020f60f624160fbece7063b08..fa66805696d97ec5cc547514b979e2a81471a455 100644
+--- a/luci-app-smartwan/htdocs/luci-static/resources/view/smartwan/interfaces.js
++++ b/luci-app-smartwan/htdocs/luci-static/resources/view/smartwan/interfaces.js
+@@ -148,7 +148,14 @@ function ifaceIndex(name) {
+ 	return (found == null) ? 0 : found;
+ }
+
++function isC8() {
++	return uci.get('smartwan', 'settings', 'c8_profile') === '1';
++}
++
+ function lineMark(name) {
++	if (isC8())
++		return '0x' + (0x10000000 + ifaceIndex(name) * 0x01000000).toString(16);
++
+ 	var base = hexToNum(uci.get('smartwan', 'settings', 'mark'), 0x10000);
+
+ 	return '0x' + (base + ifaceIndex(name) * 0x1000).toString(16);
+@@ -338,6 +345,7 @@ return view.extend({
+ 	render: function(data) {
+ 		var m, s, o;
+ 		var self = this;
++		var c8 = isC8();
+
+ 		this.state = (data && data[3]) || null;
+
+@@ -405,9 +413,11 @@ return view.extend({
+ 				uci.add('smartwan', 'interface', name);
+ 				uci.set('smartwan', name, 'enabled', '1');
+ 				uci.set('smartwan', name, 'network', network);
+-				uci.set('smartwan', name, 'track_method', 'tcp');
++				if (c8)
++					uci.set('smartwan', name, 'family', 'ipv4');
++				uci.set('smartwan', name, 'track_method', c8 ? 'icmp' : 'tcp');
+ 				uci.set('smartwan', name, 'track_port', '443');
+-				uci.set('smartwan', name, 'track', ['baidu.com', '163.com']);
++				uci.set('smartwan', name, 'track', c8 ? ['223.5.5.5', '119.29.29.29', '114.114.114.114'] : ['baidu.com', '163.com']);
+
+ 				ui.hideModal();
+
+@@ -464,14 +474,24 @@ return view.extend({
+ 		o.rmempty = false;
+ 		o.editable = true;
+
+-		o = s.option(form.ListValue, 'family', _('地址族'));
+-		o.modalonly = false;
+-		o.editable = true;
+-		o.value('both', _('IPv4 与 IPv6'));
+-		o.value('ipv4', _('仅 IPv4'));
+-		o.value('ipv6', _('仅 IPv6'));
+-		o.default = 'both';
+-		o.rmempty = false;
++		if (c8) {
++			o = s.option(form.DummyValue, '_family', _('地址族'));
++			o.modalonly = false;
++			o.textvalue = function(section_id) {
++				return uci.get('smartwan', section_id, 'family') === 'ipv6'
++					? _('仅 IPv6（C8 不参与调度）') : _('仅 IPv4');
++			};
++		}
++		else {
++			o = s.option(form.ListValue, 'family', _('地址族'));
++			o.modalonly = false;
++			o.editable = true;
++			o.value('both', _('IPv4 与 IPv6'));
++			o.value('ipv4', _('仅 IPv4'));
++			o.value('ipv6', _('仅 IPv6'));
++			o.default = 'both';
++			o.rmempty = false;
++		}
+
+ 		o = s.option(form.Value, 'weight', _('权重'));
+ 		o.modalonly = false;
+@@ -577,8 +597,15 @@ return view.extend({
+
+ 		o = s.option(form.DynamicList, 'track', _('探测目标'));
+ 		o.modalonly = true;
+-		o.placeholder = 'baidu.com';
+-		o.description = _('可填 IP 或域名，留空表示不探测（视为常在线）。域名探测目标会自动加入自建解析列表');
++		if (c8) {
++			o.placeholder = '223.5.5.5';
++			o.datatype = 'host(1)';
++			o.description = _('建议使用多个 IPv4 地址，避免域名解析或 IPv6 回退影响断线判断。');
++		}
++		else {
++			o.placeholder = 'baidu.com';
++			o.description = _('可填 IP 或域名，留空表示不探测（视为常在线）。域名探测目标会自动加入自建解析列表');
++		}
+
+ 		o = s.option(form.ListValue, 'track_method', _('探测方式'));
+ 		o.modalonly = true;
+@@ -752,6 +779,7 @@ return view.extend({
+ 		var managed = {};
+ 		var fw = this.firewallWanNets();
+ 		var out = [];
++		var c8 = isC8();
+
+ 		uci.sections('smartwan', 'interface', function(section) {
+ 			if (section.network)
+@@ -764,7 +792,7 @@ return view.extend({
+
+ 			var proto = String(section.proto || '');
+
+-			if (name === 'loopback' || proto === 'none')
++			if (name === 'loopback' || proto === 'none' || (c8 && proto === 'dhcpv6'))
+ 				return;
+
+ 			/* 看起来像 WAN 的接口默认勾选（lan 这类桥接接口默认不勾，避免误加） */
+@@ -778,7 +806,7 @@ return view.extend({
+ 				label: String(section.label || ''),
+ 				fw_zone: fw[name] || null,
+ 				/* 在防火墙外网区域里 → 优先勾选（这是最可靠的判断） */
+-				wanish: (fw[name] != null) || wanish
++				wanish: c8 ? (fw[name] === 'wan' && (name === 'wan' || name === 'wan2')) : (fw[name] != null) || wanish
+ 			});
+ 		});
+
+@@ -905,7 +933,7 @@ return view.extend({
+ 				uci.add('smartwan', 'interface', sec);
+ 				uci.set('smartwan', sec, 'network', String(f.network || sec));
+ 				uci.set('smartwan', sec, 'label', String(f.label || sec));
+-				uci.set('smartwan', sec, 'family', String(f.family || 'both'));
++				uci.set('smartwan', sec, 'family', isC8() ? 'ipv4' : String(f.family || 'both'));
+ 				uci.set('smartwan', sec, 'enabled', '1');
+ 				uci.set('smartwan', sec, 'weight', String(f.weight || 1));
+ 				uci.set('smartwan', sec, 'track_method', String(f.method || 'tcp'));
+@@ -1026,7 +1054,8 @@ return view.extend({
+ 			]),
+ 			E('table', { 'class': 'table' }, rows),
+ 			E('div', { 'class': 'alert-message' }, [
+-				_('默认只勾选看起来像 WAN 的接口（名字以 wan 开头，或协议为 pppoe/dhcp 等），请自行确认后再导入。')
++				isC8() ? _('C8 默认只勾选防火墙 wan 区域中的 wan2 和 wan。')
++				       : _('默认只勾选看起来像 WAN 的接口（名字以 wan 开头，或协议为 pppoe/dhcp 等），请自行确认后再导入。')
+ 			]),
+ 			E('div', { 'class': 'alert-message' }, [
+ 				_('导入只新增配置，不会重新下发；请核对探测目标与权重后点击「保存并应用」。')
+@@ -1053,6 +1082,7 @@ return view.extend({
+ 		var self = this;
+ 		var used = {};
+ 		var added = [];
++		var c8 = isC8();
+
+ 		/* 先落盘当前表单，避免重新渲染时丢掉未保存的修改 */
+ 		return Promise.resolve(this.map ? this.map.save() : null).then(function() {
+@@ -1063,12 +1093,12 @@ return view.extend({
+ 				uci.add('smartwan', 'interface', name);
+ 				uci.set('smartwan', name, 'enabled', '1');
+ 				uci.set('smartwan', name, 'network', iface.name);
+-				uci.set('smartwan', name, 'family', 'both');
++				uci.set('smartwan', name, 'family', c8 ? 'ipv4' : 'both');
+ 				uci.set('smartwan', name, 'weight', '1');
+ 				uci.set('smartwan', name, 'operator', 'auto');
+-				uci.set('smartwan', name, 'track_method', 'tcp');
++				uci.set('smartwan', name, 'track_method', c8 ? 'icmp' : 'tcp');
+ 				uci.set('smartwan', name, 'track_port', '443');
+-				uci.set('smartwan', name, 'track', ['baidu.com', '163.com']);
++				uci.set('smartwan', name, 'track', c8 ? ['223.5.5.5', '119.29.29.29', '114.114.114.114'] : ['baidu.com', '163.com']);
+
+ 				if (iface.label)
+ 					uci.set('smartwan', name, 'label', iface.label);
+diff --git a/luci-app-smartwan/htdocs/luci-static/resources/view/smartwan/policies.js b/luci-app-smartwan/htdocs/luci-static/resources/view/smartwan/policies.js
+index 29deeaa6b2c24c2715d22753d6e1c660043fef95..8797ea9591cdabb151cd1f66a4726200ca856cea 100644
+--- a/luci-app-smartwan/htdocs/luci-static/resources/view/smartwan/policies.js
++++ b/luci-app-smartwan/htdocs/luci-static/resources/view/smartwan/policies.js
+@@ -49,7 +49,8 @@ function safeApply() {
+  *
+  * 字段与 docs/design.md 3.4 一一对应：
+  *   enabled / priority / label / src_ip / src_mac / src_port / dst_ip /
+- *   dst_domain / dst_port / proto / target / schedule(预留) / counter
++ *   dst_domain / dst_port / proto / target / members / pool_mode / offline_action /
++ *   schedule(预留) / counter
+  *
+  * 表格按优先级升序自动排列（数值越小越先匹配）。
+  * 修改优先级后点「保存并应用」即可生效，无需手动排序按钮。
+@@ -195,6 +196,7 @@ return view.extend({
+ 	render: function() {
+ 		var m, s, o;
+ 		var self = this;
++		var c8 = uci.get('smartwan', 'settings', 'c8_profile') === '1';
+
+ 		m = new form.Map('smartwan', _('策略路由'),
+ 			_('规则按优先级升序匹配，命中即停止。数值越小越先匹配；修改优先级后点「保存并应用」即可生效。'
+@@ -239,7 +241,7 @@ return view.extend({
+ 			return section_id;
+ 		};
+
+-		/* 新增策略：自动生成不重复的段名，并把优先级排在最后 */
++		/* C8 新规则默认在下载规则和 LAN 兜底之间，避免被兜底规则遮住。 */
+ 		s.handleAdd = function(ev) {
+ 			var grid = this;
+
+@@ -252,7 +254,7 @@ return view.extend({
+ 			 */
+ 			return grid.map.save(null, true).then(function() {
+ 				var list = orderedPolicies();
+-				var priority = list.length ? (list[list.length - 1].priority + 100) : 100;
++				var priority = !c8 && list.length ? (list[list.length - 1].priority + 100) : 100;
+ 				var n = 1;
+ 				var name = 'policy1';
+
+@@ -265,6 +267,8 @@ return view.extend({
+ 				uci.set('smartwan', name, 'enabled', '1');
+ 				uci.set('smartwan', name, 'priority', String(priority));
+ 				uci.set('smartwan', name, 'target', 'balance');
++				if (c8)
++					uci.set('smartwan', name, 'family', 'ipv4');
+ 				uci.set('smartwan', name, 'counter', '1');
+
+ 				try {
+@@ -292,13 +296,23 @@ return view.extend({
+ 		o.editable = true;
+ 		o.placeholder = _('例如：办公网走第二线路');
+
++		/* 弹窗内也要有 target，才能根据当前选择显示线路列表。 */
+ 		o = s.option(form.ListValue, 'target', _('目标'));
+-		o.modalonly = false;
+ 		o.editable = true;
+ 		o.default = 'balance';
+ 		o.rmempty = false;
++		o.renderWidget = function(section_id, index, value) {
++			/* 表格可能已切换目标但尚未保存，仍用原 UCI 值作保存时的比较基准。 */
++			var parent = this.map.parent;
++			var row = parent && parent.lookupOption('target', section_id);
++			if (row)
++				value = row[0].formvalue(section_id) || value;
++			return form.ListValue.prototype.renderWidget.call(this, section_id, index, value);
++		};
+
+ 		uci.sections('smartwan', 'interface', function(section, name) {
++			if (c8 && section.family === 'ipv6')
++				return;
+ 			var label = section.label || name;
+
+ 			o.value(name, _('线路') + ' ' + label);
+@@ -314,6 +328,10 @@ return view.extend({
+ 		o.textvalue = function(section_id) {
+ 			var fam = uci.get('smartwan', section_id, 'family');
+
++			if (c8)
++				return E('small', {}, [ (fam === 'ipv6' || fam === 'v6')
++					? _('仅 IPv6（C8 不参与调度）') : _('仅 IPv4') ]);
++
+ 			if (fam === 'ipv6')
+ 				return E('small', {}, [ _('仅 IPv6') ]);
+
+@@ -337,27 +355,60 @@ return view.extend({
+
+ 		/* ---- 弹窗字段 ---- */
+
+-		/*
+-		 * 地址族**必选**，只有 IPv4 / IPv6 两种。
+-		 *
+-		 * 不提供「IPv4 + IPv6」的原因：一条策略只有一个 target，而单栈线路
+-		 * （PPPoE 双栈里 wan=移动V4、wan16=联通V6 很常见）只承载一个地址族。
+-		 * 若允许双栈，指向 wan1 的策略会给 IPv6 流量打上 wan1 的 mark，
+-		 * 而 wan1 没有 IPv6 路由表 —— 该 mark 只会让流量落到「非代理 mark → tun」
+-		 * 的规则上，IPv6 部分静默失效。所以双栈场景请建两条策略。
+-		 */
+-		o = s.option(form.ListValue, 'family', _('地址族'),
+-			_('本规则匹配哪一族流量。选「IPv4 + IPv6」时，目标为负载均衡/主路由表可一条策略同时管双栈'
+-			  + '（自动按族分流）；若目标是具体单栈线路，插件会自动剔除该线路不支持的地址族并提示。'));
+-		o.modalonly = true;
+-		o.default = 'ipv4';
+-		o.rmempty = false;
+-		o.value('both', _('IPv4 + IPv6'));
+-		o.value('ipv4', _('仅 IPv4'));
+-		o.value('ipv6', _('仅 IPv6'));
++		/* 旧的 IPv6 专用策略在 C8 下不生效。隐藏地址族控件，保存时保留原值。 */
++		if (!c8) {
++			o = s.option(form.ListValue, 'family', _('地址族'),
++				_('本规则匹配哪一族流量。选「IPv4 + IPv6」时，目标为负载均衡/主路由表可一条策略同时管双栈'
++				  + '（自动按族分流）；若目标是具体单栈线路，插件会自动剔除该线路不支持的地址族并提示。'));
++			o.modalonly = true;
++			o.default = 'ipv4';
++			o.rmempty = false;
++			o.value('both', _('IPv4 + IPv6'));
++			o.value('ipv4', _('仅 IPv4'));
++			o.value('ipv6', _('仅 IPv6'));
++		}
++		else {
++			o = s.option(form.DynamicList, 'members', _('候选线路'),
++				_('留空沿用全局调度。可依次添加线路并拖动排序，故障切换时优先使用排在前面的可用线路。'));
++			o.modalonly = true;
++			o.rmempty = true;
++			o.depends('target', 'balance');
++			var lines = [];
++			uci.sections('smartwan', 'interface', function(section, name) {
++				if (section.family === 'ipv6')
++					return;
++				lines.push(name);
++				o.value(name, section.label ? '%s (%s)'.format(section.label, name) : name);
++			});
++			o.validate = function(section_id, value) {
++				/* 除了正在输入的值，也核对已添加和从 UCI 载入的项。 */
++				var members = toArray(this.formvalue(section_id)).concat(value || []);
++				return members.every(function(name) {
++					return /^[A-Za-z0-9_]{1,15}$/.test(name) && lines.indexOf(name) !== -1;
++				}) || _('请选择「线路」页中已配置的线路。');
++			};
++
++			o = s.option(form.ListValue, 'pool_mode', _('候选线路调度'));
++			o.modalonly = true;
++			o.depends({ target: 'balance', members: /./ });
++			o.value('weighted', _('按线路权重分配新连接'));
++			o.value('failover', _('按列表顺序选择第一条可用线路'));
++			o.default = 'weighted';
++			o.rmempty = false;
++
++			o = s.option(form.ListValue, 'offline_action', _('候选线路全部不可用时'));
++			o.modalonly = true;
++			o.depends({ target: 'balance', members: /./ });
++			o.value('main', _('走主路由表'));
++			o.value('block', _('阻断新连接'));
++			o.default = 'main';
++			o.rmempty = false;
++		}
+
+ 		o = s.option(form.DynamicList, 'src_ip', _('源地址'));
+ 		o.modalonly = true;
++		if (c8)
++			o.datatype = 'ip4addr';
+ 		o.placeholder = '192.168.2.0/24';
+ 		o.description = _('源地址段，CIDR 或单个 IP，可填多项');
+
+@@ -375,6 +426,8 @@ return view.extend({
+
+ 		o = s.option(form.DynamicList, 'dst_ip', _('目的地址'));
+ 		o.modalonly = true;
++		if (c8)
++			o.datatype = 'ip4addr';
+ 		o.placeholder = '10.99.99.0/24';
+ 		o.description = _('目的地址段，CIDR 或单个 IP，可填多项');
+
+@@ -409,7 +462,8 @@ return view.extend({
+ 		o.value('tcp', _('tcp'));
+ 		o.value('udp', _('udp'));
+ 		o.value('icmp', _('icmp'));
+-		o.value('icmpv6', _('icmpv6'));
++		if (!c8)
++			o.value('icmpv6', _('icmpv6'));
+
+ 		o = s.option(form.Flag, 'counter', _('统计命中数'));
+ 		o.modalonly = true;
+@@ -424,7 +478,7 @@ return view.extend({
+ 		this.map = m;
+
+ 		/* 同一个 Map 里再挂一个「代理兼容设置」section，然后一次性渲染 */
+-		self.renderCompatOptions(m);
++		self.renderCompatOptions(m, c8);
+
+ 		return m.render();
+ 	},
+@@ -440,7 +494,7 @@ return view.extend({
+ 	 * 两个独立 Map 合并渲染在 LuCI 里不可靠（保存/重置的状态各自独立，容易漏存），
+ 	 * 同一 Map 下加一个 section 最简单也最稳。
+ 	 */
+-	renderCompatOptions: function(m) {
++	renderCompatOptions: function(m, c8) {
+ 		var s, o;
+
+ 		/*
+@@ -462,48 +516,54 @@ return view.extend({
+ 			  + '没装 Open-Box 时它不做任何事。'));
+ 		o.default = o.enabled;
+
+-		o = s.option(form.Flag, 'respect_foreign_mark', _('尊重外部 mark'),
+-			_('开启后，包上已经存在不是本插件设置的 mark 时一律 return，交给代理插件自己的规则处理。接入代理插件时建议保持开启。'));
+-		o.default = o.enabled;
+-		o.rmempty = false;
++		if (c8) {
++			o = s.option(form.DummyValue, '_c8_foreign_mark', _('尊重外部 mark'));
++			o.default = _('C8 始终跳过已标记的流量。');
++		}
++		else {
++			o = s.option(form.Flag, 'respect_foreign_mark', _('尊重外部 mark'),
++				_('开启后，包上已经存在不是本插件设置的 mark 时一律 return，交给代理插件自己的规则处理。接入代理插件时建议保持开启。'));
++			o.default = o.enabled;
++			o.rmempty = false;
+
+-		/*
+-		 * 非国内流量目标（从「分流模板」页迁移过来）：
+-		 * 只有关闭「尊重外部 mark」（smartwan 先选线）时，smartwan 才有机会
+-		 * 决定非国内流量走代理还是多线；开启「尊重外部 mark」时代理先接管，
+-		 * 此选项不生效，故设为不可选。
+-		 */
+-		o = s.option(form.ListValue, 'cn_fallback_target', _('非国内流量目标'),
+-			_('非国内 IPv4 流量的走向；接代理插件时建议选「代理插件（不干预）」，只用多线选负载均衡。'
+-			  + '仅在关闭「尊重外部 mark」时可选。'));
+-		o.value('main', _('主路由表（直连）'));
+-		o.value('balance', _('负载均衡（多线调度）'));
+-		o.value('proxy', _('代理插件（不干预）'));
++			/*
++			 * 非国内流量目标（从「分流模板」页迁移过来）：
++			 * 只有关闭「尊重外部 mark」（smartwan 先选线）时，smartwan 才有机会
++			 * 决定非国内流量走代理还是多线；开启「尊重外部 mark」时代理先接管，
++			 * 此选项不生效，故设为不可选。
++			 */
++			o = s.option(form.ListValue, 'cn_fallback_target', _('非国内流量目标'),
++				_('非国内 IPv4 流量的走向；接代理插件时建议选「代理插件（不干预）」，只用多线选负载均衡。'
++				  + '仅在关闭「尊重外部 mark」时可选。'));
++			o.value('main', _('主路由表（直连）'));
++			o.value('balance', _('负载均衡（多线调度）'));
++			o.value('proxy', _('代理插件（不干预）'));
++
++			uci.sections('smartwan', 'interface', function(section, name) {
++				if (section.family === 'ipv4' || section.family === 'both')
++					o.value(name, _('线路') + ' ' + (section.label || name) + ' (' + name + ')');
++			});
+
+-		uci.sections('smartwan', 'interface', function(section, name) {
+-			if (section.family === 'ipv4' || section.family === 'both')
+-				o.value(name, _('线路') + ' ' + (section.label || name) + ' (' + name + ')');
+-		});
++			o.default = 'balance';
++			o.rmempty = false;
++			o.depends('respect_foreign_mark', '0');
+
+-		o.default = 'balance';
+-		o.rmempty = false;
+-		o.depends('respect_foreign_mark', '0');
+-
+-		o = s.option(form.ListValue, 'cn_fallback_target6', _('非国内流量目标（IPv6）'),
+-			_('非国内 IPv6 流量的走向，与 IPv4 分开设置；接代理插件时建议选「代理插件（不干预）」。'
+-			  + '仅在关闭「尊重外部 mark」时可选。'));
+-		o.value('main', _('主路由表（直连）'));
+-		o.value('balance', _('负载均衡（多线调度）'));
+-		o.value('proxy', _('代理插件（不干预）'));
++			o = s.option(form.ListValue, 'cn_fallback_target6', _('非国内流量目标（IPv6）'),
++				_('非国内 IPv6 流量的走向，与 IPv4 分开设置；接代理插件时建议选「代理插件（不干预）」。'
++				  + '仅在关闭「尊重外部 mark」时可选。'));
++			o.value('main', _('主路由表（直连）'));
++			o.value('balance', _('负载均衡（多线调度）'));
++			o.value('proxy', _('代理插件（不干预）'));
+
+-		uci.sections('smartwan', 'interface', function(section, name) {
+-			if (section.family === 'ipv6' || section.family === 'both')
+-				o.value(name, _('线路') + ' ' + (section.label || name) + ' (' + name + ')');
+-		});
++			uci.sections('smartwan', 'interface', function(section, name) {
++				if (section.family === 'ipv6' || section.family === 'both')
++					o.value(name, _('线路') + ' ' + (section.label || name) + ' (' + name + ')');
++			});
+
+-		o.default = 'balance';
+-		o.rmempty = false;
+-		o.depends('respect_foreign_mark', '0');
++			o.default = 'balance';
++			o.rmempty = false;
++			o.depends('respect_foreign_mark', '0');
++		}
+
+ 		o = s.option(form.Flag, 'auto_rollback', _('自动回滚'),
+ 			_('下发后如果原本至少有一条线路在线、而在 1 分钟内全部掉线，自动回滚到上一个快照。'));
+@@ -565,26 +625,28 @@ return view.extend({
+ 			o.value(name, _('线路') + ' ' + (section.label || name));
+ 		});
+
+-		o = s.option(form.ListValue, 'proxy_line6', _('代理出站兜底线路（IPv6）'),
+-			_('代理内核的 IPv6 出站连接兜底走哪条 IPv6 线路。PPPoE 双栈的 v4/v6 常常挂在不同逻辑线路上'
+-			  + '（例如 wan=移动V4、wan6=移动V6），所以与上一项分开指定；同样只加 ip -6 rule，不改写代理的 mark。'
+-			  + '留空 = 自动选第一条非主路由线路（会写回配置）。'));
+-		o.default = '';
+-		o.rmempty = true;
+-		o.value('none', _('不干预（走主路由表）'));
++		if (!c8) {
++			o = s.option(form.ListValue, 'proxy_line6', _('代理出站兜底线路（IPv6）'),
++				_('代理内核的 IPv6 出站连接兜底走哪条 IPv6 线路。PPPoE 双栈的 v4/v6 常常挂在不同逻辑线路上'
++				  + '（例如 wan=移动V4、wan6=移动V6），所以与上一项分开指定；同样只加 ip -6 rule，不改写代理的 mark。'
++				  + '留空 = 自动选第一条非主路由线路（会写回配置）。'));
++			o.default = '';
++			o.rmempty = true;
++			o.value('none', _('不干预（走主路由表）'));
+
+-		uci.sections('smartwan', 'interface', function(section, name) {
+-			var fam = String(section.family == null ? 'both' : section.family);
++			uci.sections('smartwan', 'interface', function(section, name) {
++				var fam = String(section.family == null ? 'both' : section.family);
+
+-			if (section.enabled === '0')
+-				return;
++				if (section.enabled === '0')
++					return;
+
+-			/* 只列有 IPv6 网关的线路 */
+-			if (fam !== 'ipv6' && fam !== 'both')
+-				return;
++				/* 只列有 IPv6 网关的线路 */
++				if (fam !== 'ipv6' && fam !== 'both')
++					return;
+
+-			o.value(name, _('线路') + ' ' + (section.label || name));
+-		});
++				o.value(name, _('线路') + ' ' + (section.label || name));
++			});
++		}
+
+ 		o = s.option(form.Flag, 'proxy_follow_policy', _('代理内核跟随策略路由'),
+ 			_('多个代理服务器（节点）需要各走各的线路时开启：本插件会为每条「目的地址明确、且没有源地址/MAC/源接口条件」的策略'
+@@ -692,4 +754,4 @@ return view.extend({
+
+ 		return Promise.resolve();
+ 	}
+-});
+\ No newline at end of file
++});
+diff --git a/luci-app-smartwan/htdocs/luci-static/resources/view/smartwan/settings.js b/luci-app-smartwan/htdocs/luci-static/resources/view/smartwan/settings.js
+index 80c4fc7f9a859972e7e7b9b5f851c0e6d004d9b2..cfd20333317249610908b3690fd6332bb230a08c 100644
+--- a/luci-app-smartwan/htdocs/luci-static/resources/view/smartwan/settings.js
++++ b/luci-app-smartwan/htdocs/luci-static/resources/view/smartwan/settings.js
+@@ -133,9 +133,10 @@ function errText(err) {
+ function lineNames(state) {
+ 	var list = [];
+ 	var seen = {};
++	var c8 = uci.get('smartwan', 'settings', 'c8_profile') === '1';
+
+ 	uci.sections('smartwan', 'interface', function(section, name) {
+-		if (!name || seen[name])
++		if (!name || seen[name] || (c8 && section.family === 'ipv6'))
+ 			return;
+
+ 		seen[name] = true;
+@@ -147,6 +148,8 @@ function lineNames(state) {
+ 	for (var name in ifaces) {
+ 		if (!Object.prototype.hasOwnProperty.call(ifaces, name) || seen[name])
+ 			continue;
++		if (c8 && ifaces[name] && ifaces[name].family === 'ipv6')
++			continue;
+
+ 		seen[name] = true;
+ 		list.push(name);
+@@ -166,6 +169,7 @@ return L.view.extend({
+
+ 	render: function(data) {
+ 		var self = this;
++		var c8 = uci.get('smartwan', 'settings', 'c8_profile') === '1';
+ 		var ver = (data && data[1]) || null;
+ 		var geo = (ver && ver.geo_ready) || null;
+ 		var geoOk = (geo && geo.ready === true);
+@@ -224,9 +228,16 @@ return L.view.extend({
+ 			});
+ 		};
+
+-		o = s.option(form.Flag, 'ipv6', _('下发 IPv6 路由规则'),
+-			_('关闭后只处理 IPv4 流量。'));
+-		o.default = o.enabled;
++		if (c8) {
++			o = s.option(form.DummyValue, '_c8_family', _('地址族'),
++				_('C8 只调度 IPv4 流量，IPv6 继续使用系统路由。'));
++			o.default = _('仅 IPv4');
++		}
++		else {
++			o = s.option(form.Flag, 'ipv6', _('下发 IPv6 路由规则'),
++				_('关闭后只处理 IPv4 流量。'));
++			o.default = o.enabled;
++		}
+
+ 		o = s.option(form.ListValue, 'switch_mode', _('切换线路时的会话处理'),
+ 			_('secured 保留已建立会话直到自然结束（推荐）；fast 立即清理旧会话，会断开正在进行的连接。'));
+@@ -242,15 +253,24 @@ return L.view.extend({
+ 		o.default = 'balance';
+ 		o.rmempty = false;
+
+-		o = s.option(form.Value, 'mark', _('fwmark 基址'),
+-			_('十六进制字符串，例如 0x10000。第 i 条线路的 mark = 基址 + i * 0x1000。'));
+-		o.default = '0x10000';
+-		o.placeholder = '0x10000';
+-
+-		o = s.option(form.Value, 'mark_mask', _('fwmark 掩码'),
+-			_('十六进制字符串，必须覆盖「基址 + i*0x1000」的全部变化位；默认 0x1f000 覆盖 16 条线路。写成无法区分线路的值会被插件自动纠正。'));
+-		o.default = '0x1f000';
+-		o.placeholder = '0x1f000';
++		if (c8) {
++			o = s.option(form.DummyValue, '_c8_mark', _('fwmark 基址'),
++				_('C8 预设固定使用高位标记。线路从 0 开始编号，每条递增 0x01000000。'));
++			o.default = '0x10000000';
++			o = s.option(form.DummyValue, '_c8_mask', _('fwmark 掩码'));
++			o.default = '0x1f000000';
++		}
++		else {
++			o = s.option(form.Value, 'mark', _('fwmark 基址'),
++				_('十六进制字符串，例如 0x10000。第 i 条线路的 mark = 基址 + i * 0x1000。'));
++			o.default = '0x10000';
++			o.placeholder = '0x10000';
++
++			o = s.option(form.Value, 'mark_mask', _('fwmark 掩码'),
++				_('十六进制字符串，必须覆盖「基址 + i*0x1000」的全部变化位；默认 0x1f000 覆盖 16 条线路。写成无法区分线路的值会被插件自动纠正。'));
++			o.default = '0x1f000';
++			o.placeholder = '0x1f000';
++		}
+
+ 		o = s.option(form.Value, 'table_start', _('路由表号基址'),
+ 			_('第 i 条线路使用 table_start + i 作为路由表号，同时作为 ip rule 的优先级。'));
+@@ -258,12 +278,6 @@ return L.view.extend({
+ 		o.default = '100';
+ 		o.placeholder = '100';
+
+-		o = s.option(form.Value, 'sticky', _('会话保持时间（秒）'),
+-			_('用于 UDP 类会话的保持时间提示，0 表示使用默认值。'));
+-		o.datatype = 'uinteger';
+-		o.default = '600';
+-		o.placeholder = '600';
+-
+ 		/* ---- 域名解析 ---- */
+
+ 		/* 自建解析让域名策略在代理之前就能命中真实 IP：代理在场时 dnsmasq 返回的是 FakeIP，
+diff --git a/luci-app-smartwan/htdocs/luci-static/resources/view/smartwan/subscriptions.js b/luci-app-smartwan/htdocs/luci-static/resources/view/smartwan/subscriptions.js
+index 3808543be6b0c0068011354336b420c5c58cd8d6..ac1555877b13581289472b18603f3bb9882a48c6 100644
+--- a/luci-app-smartwan/htdocs/luci-static/resources/view/smartwan/subscriptions.js
++++ b/luci-app-smartwan/htdocs/luci-static/resources/view/smartwan/subscriptions.js
+@@ -259,6 +259,7 @@ function lineSelect(sub, fam, status) {
+ }
+
+ function buildSubsTable(status) {
++	var c8 = uci.get('smartwan', 'settings', 'c8_profile') === '1';
+ 	var subs = toArray(status && status.subscriptions);
+ 	var wrap = E('div', { 'class': 'sw-subs' });
+ 	var actions = E('div', { 'class': 'sw-actions' }, [
+@@ -317,9 +318,9 @@ function buildSubsTable(status) {
+ 			E('th', { 'class': 'th' }, [ _('订阅（策略名）') ]),
+ 			E('th', { 'class': 'th' }, [ _('默认出口') ]),
+ 			E('th', { 'class': 'th' }, [ _('IPv4 出口') ]),
+-			E('th', { 'class': 'th' }, [ _('IPv6 出口') ]),
++			c8 ? null : E('th', { 'class': 'th' }, [ _('IPv6 出口') ]),
+ 			E('th', { 'class': 'th' }, [ _('启用') ])
+-		])
++		].filter(Boolean))
+ 	];
+
+ 	for (var i = 0; i < subs.length; i++) {
+@@ -342,20 +343,20 @@ function buildSubsTable(status) {
+ 					_('节点') + ' ' + sub.nodes
+ 					+ ' / ' + _('域名') + ' ' + sub.domains
+ 					+ ' / IPv4 ' + sub.ipv4
+-					+ ' / IPv6 ' + sub.ipv6
++					+ (c8 ? '' : ' / IPv6 ' + sub.ipv6)
+ 				])
+ 			]),
+ 			E('td', { 'class': 'td' }, [
+ 				E('small', {}, [
+ 					_('IPv4 默认') + '：' + lineLabel(status, sub.default_line4),
+-					E('br'),
+-					_('IPv6 默认') + '：' + lineLabel(status, sub.default_line6)
+-				])
++					c8 ? null : E('br'),
++					c8 ? null : _('IPv6 默认') + '：' + lineLabel(status, sub.default_line6)
++				].filter(Boolean))
+ 			]),
+ 			E('td', { 'class': 'td' }, [ lineSelect(sub, 'ipv4', status) ]),
+-			E('td', { 'class': 'td' }, [ lineSelect(sub, 'ipv6', status) ]),
++			c8 ? null : E('td', { 'class': 'td' }, [ lineSelect(sub, 'ipv6', status) ]),
+ 			E('td', { 'class': 'td' }, [ chk ])
+-		]));
++		].filter(Boolean)));
+ 	}
+
+ 	wrap.appendChild(E('table', { 'class': 'table sw-subs-table' }, rows));
+@@ -399,9 +400,11 @@ return view.extend({
+ 	render: function() {
+ 		var m, s, o;
+ 		var self = this;
++		var c8 = uci.get('smartwan', 'settings', 'c8_profile') === '1';
+
+ 		m = new form.Map('smartwan', _('订阅出口'),
+-			_('定时读取 Open-Box 的全部订阅（默认每 4 小时，可修改），把每个订阅内的所有服务器地址'
++			c8 ? _('定时读取 Open-Box 订阅，为各订阅中的域名和 IPv4 地址选择出口线路。')
++			: _('定时读取 Open-Box 的全部订阅（默认每 4 小时，可修改），把每个订阅内的所有服务器地址'
+ 			  + '（域名 / IPv4 / IPv6）自动加入同名策略路由，并为 IPv4、IPv6 分别选择出口线路。'
+ 			  + '默认出口是「非兜底线路」：第一条启用的非备用（非 standby）线路。'));
+
+@@ -427,7 +430,8 @@ return view.extend({
+ 		o.rmempty = true;
+
+ 		o = s.option(form.Flag, 'auto_policy', _('自动生成订阅策略路由'),
+-			_('为每个订阅生成 v4/v6 两条策略（显示名 = 订阅名），并把订阅内所有服务器地址'
++			c8 ? _('只生成 IPv4 策略。关闭后仍可查看订阅。')
++			: _('为每个订阅生成 v4/v6 两条策略（显示名 = 订阅名），并把订阅内所有服务器地址'
+ 			  + '加入对应策略。关闭后本页仍可查看订阅，但不会下发规则。'));
+ 		o.default = o.enabled;
+ 		o.rmempty = false;
+@@ -559,6 +563,7 @@ return view.extend({
+ 	/* 把表格里的订阅出口写回 config subscription 段 */
+ 	saveSubs: function() {
+ 		var status = this.status;
++		var c8 = uci.get('smartwan', 'settings', 'c8_profile') === '1';
+ 		var subs = toArray(status && status.subscriptions);
+
+ 		if (subs.length === 0)
+@@ -578,7 +583,7 @@ return view.extend({
+
+ 			/* 全默认（两个出口都没设置、且启用）→ 不建段，避免刷一堆无意义的 uci 段 */
+ 			var untouched = (!sub.line4 || sub.line4 === '')
+-			                && (!sub.line6 || sub.line6 === '')
++			                && (c8 || !sub.line6 || sub.line6 === '')
+ 			                && (sub.enabled !== false);
+
+ 			if (existing[sub.name]) {
+@@ -601,10 +606,12 @@ return view.extend({
+ 			else
+ 				uci.unset('smartwan', sub.section, 'line4');
+
+-			if (sub.line6 && sub.line6 !== '')
+-				uci.set('smartwan', sub.section, 'line6', sub.line6);
+-			else
+-				uci.unset('smartwan', sub.section, 'line6');
++			if (!c8) {
++				if (sub.line6 && sub.line6 !== '')
++					uci.set('smartwan', sub.section, 'line6', sub.line6);
++				else
++					uci.unset('smartwan', sub.section, 'line6');
++			}
+
+ 			uci.set('smartwan', sub.section, 'enabled', (sub.enabled === false) ? '0' : '1');
+ 		}
+diff --git a/luci-app-smartwan/po/templates/smartwan.pot b/luci-app-smartwan/po/templates/smartwan.pot
+index 4dc46151a06a2fb25ff90d6a2a96594ac2a31f4b..f2f5e000a75a3683de0adfb27bb162bb3426a512 100644
+--- a/luci-app-smartwan/po/templates/smartwan.pot
++++ b/luci-app-smartwan/po/templates/smartwan.pot
+@@ -399,3 +399,70 @@ msgstr "清理失败："
+ msgid "正在生成诊断报告，请稍候…"
+ msgstr "正在生成诊断报告，请稍候…"
+
++#: htdocs/luci-static/resources/view/smartwan/balance.js
++msgid "关闭后全局调度和策略的候选线路都将停用。"
++msgstr "关闭后全局调度和策略的候选线路都将停用。"
++
++#: htdocs/luci-static/resources/view/smartwan/interfaces.js htdocs/luci-static/resources/view/smartwan/policies.js
++msgid "仅 IPv6（C8 不参与调度）"
++msgstr "仅 IPv6（C8 不参与调度）"
++
++#: htdocs/luci-static/resources/view/smartwan/interfaces.js
++msgid "建议使用多个 IPv4 地址，避免域名解析或 IPv6 回退影响断线判断。"
++msgstr "建议使用多个 IPv4 地址，避免域名解析或 IPv6 回退影响断线判断。"
++
++#: htdocs/luci-static/resources/view/smartwan/interfaces.js
++msgid "C8 默认只勾选防火墙 wan 区域中的 wan2 和 wan。"
++msgstr "C8 默认只勾选防火墙 wan 区域中的 wan2 和 wan。"
++
++#: htdocs/luci-static/resources/view/smartwan/policies.js
++msgid "候选线路"
++msgstr "候选线路"
++
++#: htdocs/luci-static/resources/view/smartwan/policies.js
++msgid "留空沿用全局调度。可依次添加线路并拖动排序，故障切换时优先使用排在前面的可用线路。"
++msgstr "留空沿用全局调度。可依次添加线路并拖动排序，故障切换时优先使用排在前面的可用线路。"
++
++#: htdocs/luci-static/resources/view/smartwan/policies.js
++msgid "请选择「线路」页中已配置的线路。"
++msgstr "请选择「线路」页中已配置的线路。"
++
++#: htdocs/luci-static/resources/view/smartwan/policies.js
++msgid "候选线路调度"
++msgstr "候选线路调度"
++
++#: htdocs/luci-static/resources/view/smartwan/policies.js
++msgid "按线路权重分配新连接"
++msgstr "按线路权重分配新连接"
++
++#: htdocs/luci-static/resources/view/smartwan/policies.js
++msgid "按列表顺序选择第一条可用线路"
++msgstr "按列表顺序选择第一条可用线路"
++
++#: htdocs/luci-static/resources/view/smartwan/policies.js
++msgid "候选线路全部不可用时"
++msgstr "候选线路全部不可用时"
++
++#: htdocs/luci-static/resources/view/smartwan/policies.js
++msgid "阻断新连接"
++msgstr "阻断新连接"
++
++#: htdocs/luci-static/resources/view/smartwan/policies.js
++msgid "C8 始终跳过已标记的流量。"
++msgstr "C8 始终跳过已标记的流量。"
++
++#: htdocs/luci-static/resources/view/smartwan/settings.js
++msgid "C8 只调度 IPv4 流量，IPv6 继续使用系统路由。"
++msgstr "C8 只调度 IPv4 流量，IPv6 继续使用系统路由。"
++
++#: htdocs/luci-static/resources/view/smartwan/settings.js
++msgid "C8 预设固定使用高位标记。线路从 0 开始编号，每条递增 0x01000000。"
++msgstr "C8 预设固定使用高位标记。线路从 0 开始编号，每条递增 0x01000000。"
++
++#: htdocs/luci-static/resources/view/smartwan/subscriptions.js
++msgid "定时读取 Open-Box 订阅，为各订阅中的域名和 IPv4 地址选择出口线路。"
++msgstr "定时读取 Open-Box 订阅，为各订阅中的域名和 IPv4 地址选择出口线路。"
++
++#: htdocs/luci-static/resources/view/smartwan/subscriptions.js
++msgid "只生成 IPv4 策略。关闭后仍可查看订阅。"
++msgstr "只生成 IPv4 策略。关闭后仍可查看订阅。"
+diff --git a/luci-app-smartwan/po/zh-cn/smartwan.po b/luci-app-smartwan/po/zh-cn/smartwan.po
+index 0fca0cd9c05362f8dd56981b23390420f62aa22f..d51a2afbdee23d9d74a99e4cbcfdaad171085691 100644
+--- a/luci-app-smartwan/po/zh-cn/smartwan.po
++++ b/luci-app-smartwan/po/zh-cn/smartwan.po
+@@ -2995,3 +2995,70 @@ msgstr "清理失败："
+ msgid "正在生成诊断报告，请稍候…"
+ msgstr "正在生成诊断报告，请稍候…"
+
++#: htdocs/luci-static/resources/view/smartwan/balance.js
++msgid "关闭后全局调度和策略的候选线路都将停用。"
++msgstr "关闭后全局调度和策略的候选线路都将停用。"
++
++#: htdocs/luci-static/resources/view/smartwan/interfaces.js htdocs/luci-static/resources/view/smartwan/policies.js
++msgid "仅 IPv6（C8 不参与调度）"
++msgstr "仅 IPv6（C8 不参与调度）"
++
++#: htdocs/luci-static/resources/view/smartwan/interfaces.js
++msgid "建议使用多个 IPv4 地址，避免域名解析或 IPv6 回退影响断线判断。"
++msgstr "建议使用多个 IPv4 地址，避免域名解析或 IPv6 回退影响断线判断。"
++
++#: htdocs/luci-static/resources/view/smartwan/interfaces.js
++msgid "C8 默认只勾选防火墙 wan 区域中的 wan2 和 wan。"
++msgstr "C8 默认只勾选防火墙 wan 区域中的 wan2 和 wan。"
++
++#: htdocs/luci-static/resources/view/smartwan/policies.js
++msgid "候选线路"
++msgstr "候选线路"
++
++#: htdocs/luci-static/resources/view/smartwan/policies.js
++msgid "留空沿用全局调度。可依次添加线路并拖动排序，故障切换时优先使用排在前面的可用线路。"
++msgstr "留空沿用全局调度。可依次添加线路并拖动排序，故障切换时优先使用排在前面的可用线路。"
++
++#: htdocs/luci-static/resources/view/smartwan/policies.js
++msgid "请选择「线路」页中已配置的线路。"
++msgstr "请选择「线路」页中已配置的线路。"
++
++#: htdocs/luci-static/resources/view/smartwan/policies.js
++msgid "候选线路调度"
++msgstr "候选线路调度"
++
++#: htdocs/luci-static/resources/view/smartwan/policies.js
++msgid "按线路权重分配新连接"
++msgstr "按线路权重分配新连接"
++
++#: htdocs/luci-static/resources/view/smartwan/policies.js
++msgid "按列表顺序选择第一条可用线路"
++msgstr "按列表顺序选择第一条可用线路"
++
++#: htdocs/luci-static/resources/view/smartwan/policies.js
++msgid "候选线路全部不可用时"
++msgstr "候选线路全部不可用时"
++
++#: htdocs/luci-static/resources/view/smartwan/policies.js
++msgid "阻断新连接"
++msgstr "阻断新连接"
++
++#: htdocs/luci-static/resources/view/smartwan/policies.js
++msgid "C8 始终跳过已标记的流量。"
++msgstr "C8 始终跳过已标记的流量。"
++
++#: htdocs/luci-static/resources/view/smartwan/settings.js
++msgid "C8 只调度 IPv4 流量，IPv6 继续使用系统路由。"
++msgstr "C8 只调度 IPv4 流量，IPv6 继续使用系统路由。"
++
++#: htdocs/luci-static/resources/view/smartwan/settings.js
++msgid "C8 预设固定使用高位标记。线路从 0 开始编号，每条递增 0x01000000。"
++msgstr "C8 预设固定使用高位标记。线路从 0 开始编号，每条递增 0x01000000。"
++
++#: htdocs/luci-static/resources/view/smartwan/subscriptions.js
++msgid "定时读取 Open-Box 订阅，为各订阅中的域名和 IPv4 地址选择出口线路。"
++msgstr "定时读取 Open-Box 订阅，为各订阅中的域名和 IPv4 地址选择出口线路。"
++
++#: htdocs/luci-static/resources/view/smartwan/subscriptions.js
++msgid "只生成 IPv4 策略。关闭后仍可查看订阅。"
++msgstr "只生成 IPv4 策略。关闭后仍可查看订阅。"
+diff --git a/smartwan/Makefile b/smartwan/Makefile
+index 9e4f13244d486b3f8d9dd46c0e216c8c568ce8d0..6d72d8298deee5fcee56e82d359c7c79af961416 100644
+--- a/smartwan/Makefile
++++ b/smartwan/Makefile
+@@ -38,7 +38,7 @@ include $(TOPDIR)/rules.mk
+
+ PKG_NAME:=smartwan
+ PKG_VERSION:=1.2.2
+-PKG_RELEASE:=3
++PKG_RELEASE:=4
+
+ PKG_LICENSE:=GPL-2.0
+ # 占位，请替换为实际维护者（OpenWrt 包规范要求 "Name <email>" 形式）
+@@ -56,7 +56,7 @@ define Package/smartwan
+   SUBMENU:=Routing and Redirection
+   TITLE:=Multi-WAN load balancing and policy routing (nftables)
+   URL:=https://github.com/smartwan/smartwan
+-  DEPENDS:=+ip +nftables +conntrack \
++  DEPENDS:=+ip-full +nftables +conntrack \
+ 	+ucode +ucode-mod-fs +ucode-mod-uci +ucode-mod-ubus \
+ 	+ucode-mod-uloop +ucode-mod-log \
+ 	+libubox +jshn +procd
+@@ -67,7 +67,7 @@ define Package/smartwan
+   #     故已从依赖中移除 —— 少两个模块，第三方/自制固件（如 Kwrt）装不上的概率明显下降。
+   #   * `conntrack` 是 conntrack-tools 里 BuildPackage 出来的真实包名（不是 `conntrack-tools`）；
+   #     仅用于 `conntrack -D` 清会话与 `diag` 展示，缺失时相关功能自动降级（见 route.uc/diag.uc）。
+-  #   * `ip` 由 iproute2 的 ip-tiny/ip-full 提供（mwan3 同样依赖 `+ip`）；
++  #   * C8 的策略路由依赖 ip-full；
+   #   * `jshn` 提供 `jsonfilter`，只有 CLI 展示用它，缺失时 CLI 以 "-" 兜底。
+   #   * 域名分流另需 `dnsmasq-full`（nftset），列为推荐依赖，不硬依赖。
+   # 不使用 PKGARCH:=all —— 见文件头说明（含 C 编译产物）
+@@ -268,7 +268,7 @@ define Package/smartwan/postrm
+ 	fi
+
+ 	# ---- 3) 删除自有 ip rule 与路由表 ----
+-	# 第 i 条线路：mark = settings.mark + i*0x1000，表号 = settings.table_start + i（i = 0..15）。
++	# 第 i 条线路：mark = settings.mark + i*STEP，表号 = settings.table_start + i（i = 0..15）。
+ 	# 安全边界：
+ 	#   * ip rule 一律按「本插件 mark/mask + 本插件表号」精确删除 —— 只会命中自己的规则；
+ 	#   * `ip route flush table` 只在 /etc/config/smartwan 仍存在时执行（此时表号段可证明归本插件），
+@@ -281,14 +281,22 @@ define Package/smartwan/postrm
+ 		[ -n "$$MASK" ] || MASK=0x1f000
+ 		TS=$$(uci -q get smartwan.settings.table_start 2>/dev/null || true)
+ 		[ -n "$$TS" ] || TS=100
++		STEP=0x1000
++		if [ "$$(uci -q get smartwan.settings.c8_profile)" = 1 ]; then
++			MARK=0x10000000
++			MASK=0x1f000000
++			STEP=0x01000000
++		fi
+ 		FLUSH_TABLES=0
+-		[ -r /etc/config/smartwan ] && FLUSH_TABLES=1
++		[ -r /etc/config/smartwan ] && [ "$$STEP" = 0x1000 ] && FLUSH_TABLES=1
+ 		i=0
+ 		while [ $$i -lt 16 ]; do
+-			M=$$((MARK + i * 0x1000))
++			M=$$((MARK + i * STEP))
+ 			T=$$((TS + i))
+ 			ip rule del fwmark $$M/$$MASK lookup $$T 2>/dev/null || true
+-			ip -6 rule del fwmark $$M/$$MASK lookup $$T 2>/dev/null || true
++			if [ "$$STEP" = 0x1000 ]; then
++				ip -6 rule del fwmark $$M/$$MASK lookup $$T 2>/dev/null || true
++			fi
+ 			if [ $$FLUSH_TABLES -eq 1 ]; then
+ 				ip route flush table $$T 2>/dev/null || true
+ 				ip -6 route flush table $$T 2>/dev/null || true
+diff --git a/smartwan/files/usr/share/smartwan/daemon.uc b/smartwan/files/usr/share/smartwan/daemon.uc
+index 4cc6a2cdda10220f49f1e4115327f5d16218f958..a9f4847a0ca2a0578e91aa3bf78f3add406725d4 100644
+--- a/smartwan/files/usr/share/smartwan/daemon.uc
++++ b/smartwan/files/usr/share/smartwan/daemon.uc
+@@ -362,6 +362,8 @@ function d_collect_states(m) {
+ 			}
+ 		}
+
++		if (sw_bool(m.settings.c8_profile) && (st.dev == null || sw__norm_v4(st.gw4) == null))
++			st.state = 'disabled';
+ 		states[name] = st;
+ 	}
+
+@@ -382,6 +384,9 @@ function d_effective_model(m) {
+ 	b.enabled = true;
+ 	b.mode = 'failover';
+ 	b.members = [ D.override ];
++	// 临时一键选线在独立池内也生效，但不将未授权线路加入受限池。
++	if (sw_bool(m.settings.c8_profile))
++		m.override = D.override;
+ 	m.balance = b;
+ 	return m;
+ }
+@@ -1235,7 +1240,15 @@ function d_diag_child() {
+
+ /* 自建域名解析：解析策略域名 → 写真实 IP 进集合（不依赖代理插件/dnsmasq 视图）
+  * force=true 忽略刷新周期（配置变更/手动触发）；返回 null 表示本版本没有这个能力。 */
++function d_c8_skip_self(m) {
++	if (type(m) != 'object' || type(m.settings) != 'object' || !sw_bool(m.settings.c8_profile))
++		return false;
++	return (type(D.last_txn) == 'object' && D.last_txn.ok != true) || !sw_dns_self_enabled(m);
++}
++
+ function d_dns_tick(m, force) {
++	if (d_c8_skip_self(m != null ? m : D.model))
++		return { ok: true, skipped: true };
+ 	if (type(sw_dns_self_refresh) != 'function')
+ 		return null;
+
+@@ -1559,20 +1572,23 @@ function d_legacy_apply(m_eff, states) {
+ }
+
+ // 统一入口：优先事务（预检 + 快照 + 校验 + 自动回滚），否则退化
+-function d_txn_apply(m_eff, states, reason) {
++function d_txn_apply(m_eff, states, reason, previous_model) {
++	let c8 = sw_bool(m_eff.settings.c8_profile);
+ 	if (D_MODS.txn) {
+-		let r = d_try3(sw_txn_apply, m_eff, states, { reason: reason });
++		let r = d_try3(sw_txn_apply, m_eff, states, { reason: reason, previous_model: previous_model });
+
+ 		if (type(r) == 'object') {
+ 			let norm = d_txn_norm(r);
+ 			norm.legacy = false;
+ 			return norm;
+ 		}
+-		d_logc("run", 'warn', 'sw_txn_apply 没有返回结果，退化为内置下发流程');
+-	} else {
++		if (!c8) d_logc("run", 'warn', 'sw_txn_apply 没有返回结果，退化为内置下发流程');
++	} else if (!c8) {
+ 		d_logc("run", 'warn', 'txn.uc 未载入，使用内置下发流程（无预检/无快照/无自动回滚）');
+ 	}
+
++	if (c8)
++		return d_txn_norm({ ok: false, route_ok: false, errors: [ 'C8 事务不可用，已停止下发' ] });
+ 	let legacy = d_legacy_apply(m_eff, states);
+ 	return d_txn_norm(legacy);
+ }
+@@ -1875,6 +1891,9 @@ function d_apply_inner(reason, opts) {
+ 		d_logc("run", 'err', '模型加载失败，保留上一次下发结果（' + reason + '）');
+ 		return { ok: false, errors: errors, reason: reason, generation: D.generation, changed: false };
+ 	}
++	let last_model = D.model;
++	let previous_model = (reason == 'state-change' && D.nft_ok && D.route_ok && D.dns_ok
++		&& type(D.last_txn) == 'object' && D.last_txn.ok) ? D.model : null;
+ 	D.model = m;
+
+ 	if (!opts.keep_override) D.override = null;
+@@ -1923,7 +1942,7 @@ function d_apply_inner(reason, opts) {
+ 	let pre_online = d_online_count(m, states);
+
+ 	// 3) 事务下发：生成/预检 → 快照 → 路由 → nft → 校验 → 失败回滚
+-	let txn = d_txn_apply(m_eff, states, reason);
++	let txn = d_txn_apply(m_eff, states, reason, previous_model);
+
+ 	D.last_txn = {
+ 		ok: txn.ok,
+@@ -1938,7 +1957,11 @@ function d_apply_inner(reason, opts) {
+ 	D.nft_ok = (type(txn.nft) == 'object' && txn.nft.ok == true);
+ 	D.route_ok = (txn.route_ok == true);
+
+-	if (type(txn.applied) == 'array') {
++	let failed_c8 = sw_bool(m.settings.c8_profile) && !txn.ok;
++	if (failed_c8) {
++		D.dns_ok = false;
++		D.route_ok = false;
++	} else if (type(txn.applied) == 'array') {
+ 		D.applied = txn.applied;
+ 	} else {
+ 		D.applied = [];
+@@ -1952,6 +1975,20 @@ function d_apply_inner(reason, opts) {
+ 	if (txn.rolled_back)
+ 		d_logc("run", 'warn', '本次下发失败已自动回滚到事务前快照（' + reason + '）');
+
++	if (failed_c8) {
++		// 不让未生效的配置重写 dhcp、触发新解析或覆盖已回滚的集合。
++		if (type(last_model) == 'object') {
++			D.model = last_model;
++			try { sw_health_start(last_model, swd_on_health_change); } catch (e) { }
++		}
++		if (D_MODS.snapshot && D.last_txn.snapshot != null)
++			d_try1(sw_snap_prune, D_SNAP_KEEP);
++		d_write_status(reason);
++		return { ok: false, errors: errors, warnings: warnings, reason: reason,
++		         generation: D.generation, changed: false, rolled_back: txn.rolled_back,
++		         snapshot: D.last_txn.snapshot, precheck: txn.precheck, verify: txn.verify };
++	}
++
+ 	// 4) 域名分流（dnsmasq nftset 段，写 uci /etc/config/dhcp 的 ipset 段）
+ 	//    必须在 nft 表建立之后：集合要先存在，dnsmasq reload 才有写入目标（design.md 4.4）
+ 	try {
+@@ -2000,7 +2037,9 @@ function d_apply_inner(reason, opts) {
+ 		 * 而且期间若有并发写还会互相覆盖。
+ 		 */
+ 		if (txn.ok) {
+-			try { sds_restore_sets(); } catch (e) { }
++			if (!d_c8_skip_self(m)) {
++				try { sds_restore_sets(); } catch (e) { }
++			}
+ 			D.last_restored_gen = D.generation;
+ 		}
+ 	d_write_status(reason);
+@@ -2080,12 +2119,14 @@ function swd_on_health_change(name, old_state, new_state) {
+ 			try { mode = '' + m.settings.switch_mode; } catch (e) { mode = 'secured'; }
+
+ 			if (mode == 'fast') {
++				let result = null;
+ 				try {
+-					sw_route_flush_conntrack(ifc.mark);
+-					d_logc("balance", 'notice', '线路 ' + name + ' 下线，已清理其会话（switch_mode=fast）');
+-				} catch (e) {
+-					d_logc("balance", 'warn', '清理线路 ' + name + ' 会话失败: ' + '' + e);
+-				}
++					result = sw_route_flush_conntrack(ifc.mark, m.settings.mark_mask, m.settings.c8_profile);
++				} catch (e) { result = null; }
++				if (type(result) == 'object' && result.ok == true)
++					d_logc("balance", 'notice', '线路 ' + name + ' 下线，已定向清理其会话（switch_mode=fast）');
++				else
++					d_logc("balance", 'warn', '线路 ' + name + ' 未匹配会话或定向清理失败，未扩大清理范围');
+ 			} else {
+ 				d_logc("balance", 'info', '线路 ' + name + ' 下线，保留既有会话（switch_mode=secured）');
+ 			}
+@@ -2767,12 +2808,18 @@ function swd_method_switch(req, msg) {
+ }
+
+ function swd_method_flush(req, msg) {
+-	msg = (type(msg) == 'object') ? msg : {};
++	if (type(msg) != 'object')
++		return { ok: false, flushed: 0, errors: [ '清理参数无效' ] };
++	let target_given = false;
++	for (let key in msg)
++		if (key == 'interface') target_given = true;
+ 	let m = D.model;
+ 	let errors = [];
+ 	let targets = [];
+
+-	if (type(msg.interface) == 'string' && length(msg.interface) > 0) {
++	if (target_given) {
++		if (type(msg.interface) != 'string' || length(msg.interface) == 0)
++			return { ok: false, flushed: 0, errors: [ '线路参数无效' ] };
+ 		targets[length(targets)] = msg.interface;
+ 	} else {
+ 		let ifl = (m != null && type(m.ifaces) == 'array') ? m.ifaces : [];
+@@ -2790,15 +2837,17 @@ function swd_method_flush(req, msg) {
+ 		let ifc = null;
+ 		try { ifc = (m != null) ? sw_model_iface(m, name) : null; } catch (e) { ifc = null; }
+ 		if (type(ifc) != 'object') {
+-			errors[length(errors)] = '未知线路: ' + name;
++			errors[length(errors)] = '未知线路，未清理会话';
+ 			continue;
+ 		}
++		let result = null;
+ 		try {
+-			sw_route_flush_conntrack(ifc.mark);
++			result = sw_route_flush_conntrack(ifc.mark, m.settings.mark_mask, m.settings.c8_profile);
++		} catch (e) { result = null; }
++		if (type(result) == 'object' && result.ok == true)
+ 			flushed++;
+-		} catch (e) {
+-			errors[length(errors)] = name + ': ' + '' + e;
+-		}
++		else
++			errors[length(errors)] = name + ' 未匹配会话或定向清理失败，未扩大清理范围';
+ 	}
+
+ 	if (length(targets) == 0) errors[length(errors)] = '没有可清理的线路';
+@@ -3877,6 +3926,8 @@ function d_openbox_dns_replan() {
+
+ /* 心跳里的周期解析：后台子进程完成后读缓存，订阅域名有新结果则补 to-rule */
+ function d_dns_tick_and_replan() {
++	if (d_c8_skip_self(D.model))
++		return { ok: true, skipped: true };
+ 	/* 直接读文件（后台子进程写 dns.json，主进程内存缓存不会更新） */
+ 	let st = null;
+
+@@ -3936,7 +3987,7 @@ function d_heartbeat() {
+ 		D.last_restored_gen = D.generation;
+
+ 		/* 首次启动时表是新搭的，元素由随后的 DNS 轮次正常写入，不必补 */
+-		if (first != true && D.generation > 0) {
++		if (first != true && D.generation > 0 && !d_c8_skip_self(D.model)) {
+ 			try { sds_restore_sets(); } catch (e) { }
+ 		}
+ 	}
+diff --git a/smartwan/files/usr/share/smartwan/health.uc b/smartwan/files/usr/share/smartwan/health.uc
+index a231b5864a6f9191cd3f2e7b63e27bd63f081004..cc3a0e60e27e441d7c9e8b53b55cdc4ac4027e4b 100644
+--- a/smartwan/files/usr/share/smartwan/health.uc
++++ b/smartwan/files/usr/share/smartwan/health.uc
+@@ -19,8 +19,8 @@
+ //   * 每 tick 只探测一条到期线路，round-robin 轮转，避免同步 popen 长时间阻塞 uloop
+ //   * score ∈ [0, down+up]，初始 down+up（在线）；只有"对外状态"变化才回调主进程重新下发
+ //   * quality_check=1 时用 latency_recover/loss_recover 与 latency_fail/loss_fail 做双阈值滞回：
+-//       优于 recover → 成功；劣于 fail → 失败；中间区间 → 分数保持（degraded）
+-//   * connecting / disconnecting 是内部过渡相位，对外统一映射为 offline（尚未完全可用）
++//       优于 recover → 成功；劣于 fail → 失败；中间区间 → 保持可用性并中断连续计数
++//   * connecting 是内部恢复相位，对外仍为 offline；上下线都要满足连续轮数
+
+ let SHF_FS = null;
+ let SHF_ULOOP = null;
+@@ -186,12 +186,17 @@ function shf_rec_params(rec, iface) {
+ 	rec.reliability = shf_int(iface.reliability, 1);
+ 	if (rec.reliability < 1) rec.reliability = 1;
+
++	let last_up = rec.up, last_down = rec.down;
+ 	rec.up = shf_int(iface.up, 3);
+ 	if (rec.up < 1) rec.up = 1;
+ 	rec.down = shf_int(iface.down, 3);
+ 	if (rec.down < 1) rec.down = 1;
+ 	rec.max = rec.up + rec.down;
+-	if (!shf_is_num(rec.score) || rec.score > rec.max) rec.score = rec.max;
++	// 保留同一组阈值下的连续轮数；修改阈值时只重置计数，不改变可用性。
++	if (!shf_is_num(rec.score) || last_up != rec.up || last_down != rec.down) {
++		if (rec.phase == 'connecting') rec.phase = 'offline';
++		rec.score = (rec.phase == 'offline') ? 0 : rec.max;
++	}
+
+ 	rec.interval = shf_int(iface.interval, 10);
+ 	if (rec.interval < 1) rec.interval = 1;
+@@ -236,7 +241,7 @@ function shf_record_new(m, iface) {
+ 		up: 3,
+ 		down: 3,
+ 		max: 6,
+-		score: 6,
++		score: null,
+ 		interval: 10,
+ 		failure_interval: 3,
+ 		recovery_interval: 5,
+@@ -290,7 +295,8 @@ function shf_refresh_route(rec) {
+
+ 	let up = (st.up == true);
+ 	if (!up && rec.dev != null && rec.gw4 != null) up = true;   // 兼容只回填 dev/gw 的实现
+-	rec.routed = (up && rec.dev != null);
++	/* C8 的 IPv4 策略路由需要已就绪的网关。 */
++	rec.routed = (up && rec.dev != null && (!rec.c8_profile || rec.gw4 != null));
+ 	rec.src = rec.use6 ? rec.src6 : rec.src4;
+ 	return rec.routed;
+ }
+@@ -473,7 +479,7 @@ function shf_run_probe(rec) {
+ 		let doc = shf_probe_one(rec, t, use6);
+
+ 		/* 域名在首选族没有地址（或没打通）时，换另一族再试一次 */
+-		if (fam == 0 && shf_probe_unreachable(doc)) {
++		if (!rec.c8_profile && fam == 0 && shf_probe_unreachable(doc)) {
+ 			let d2 = shf_probe_one(rec, t, !use6);
+
+ 			if (!shf_probe_unreachable(d2))
+@@ -543,7 +549,7 @@ function shf_interval(rec) {
+ 	return secs;
+ }
+
+-// 判定本轮属于 success / fail / hold（hold = 质量滞回区间，分数不变）
++// 判定本轮属于 success / fail / hold（hold = 质量滞回区间，可用性不变）
+ function shf_verdict(rec, agg) {
+ 	let ok = (type(agg) == 'object') && (agg.ok_count >= rec.reliability);
+ 	if (!ok) return { verdict: 'fail', ok: false, bad_quality: false };
+@@ -577,23 +583,25 @@ function shf_apply_round(rec, agg) {
+ 	rec.probes = (type(agg) == 'object' && type(agg.results) == 'array') ? agg.results : [];
+ 	rec.sample_time = time();
+
+-	if (v.verdict == 'success') {
+-		rec.score = rec.score + 1;
+-		if (rec.score > rec.max) rec.score = rec.max;
+-		if (rec.score > rec.up) rec.phase = 'online';
+-		else if (rec.score == rec.up) rec.phase = 'connecting';
+-		else rec.phase = 'offline';
+-	} else if (v.verdict == 'fail') {
+-		rec.score = rec.score - 1;
+-		if (rec.score < 0) rec.score = 0;
+-		if (rec.score > rec.up) rec.phase = 'online';
+-		else if (rec.score == rec.up) rec.phase = 'disconnecting';
+-		else rec.phase = 'offline';
++	// 在线侧从满分累计连续失败，离线侧从零累计连续成功。
++	// 每次切换都重置到另一端，防止短暂故障后一次成功就回切。
++	if (old == 'offline') {
++		rec.score = (v.verdict == 'success') ? rec.score + 1 : 0;
++		if (rec.score >= rec.up) {
++			rec.score = rec.max;
++			rec.phase = 'online';
++		} else {
++			rec.phase = rec.score > 0 ? 'connecting' : 'offline';
++		}
+ 	} else {
+-		// hold：分数保持，但质量已变差
+-		if (rec.score > rec.up) rec.phase = 'degraded';
++		rec.score = (v.verdict == 'fail') ? rec.score - 1 : rec.max;
++		if (rec.score <= rec.up) {
++			rec.score = 0;
++			rec.phase = 'offline';
++		} else {
++			rec.phase = v.bad_quality ? 'degraded' : 'online';
++		}
+ 	}
+-	if (rec.phase == 'online' && v.bad_quality) rec.phase = 'degraded';
+
+ 	let now = shf_ext_state(rec);
+ 	if (now != old) {
+@@ -766,6 +774,7 @@ function sw_health_start(m, on_change) {
+ 			rec.enabled = rec.enabled && enabled;
+ 		}
+
++		rec.c8_profile = sw_bool(settings.c8_profile);
+ 		// 立刻查一次路由态，保证首次下发就有正确的 dev/gw（而不是等第一个 tick）
+ 		shf_refresh_route(rec);
+ 		if (rec.enabled && rec.routed) rec.managed = (length(rec.track) > 0);
+diff --git a/smartwan/files/usr/share/smartwan/model.uc b/smartwan/files/usr/share/smartwan/model.uc
+index a69d74d4b37b4e2fa6ddee2301a78538741881c6..62dd722cb57a1df5f668d6f2315a4ed5984480ae 100644
+--- a/smartwan/files/usr/share/smartwan/model.uc
++++ b/smartwan/files/usr/share/smartwan/model.uc
+@@ -323,27 +323,27 @@ function sw__model_or(a, b) {
+ /*
+  * 自动推导 mark_mask。
+  *
+- * 线路 mark = base + i*0x1000（design.md 2），所以「能区分不同线路」的掩码必须覆盖
+- * base 与 base+(n-1)*0x1000 之间所有会变化的位。
++ * 线路 mark = base + i*step，通用模式步长为 0x1000，C8 使用 0x01000000。
++ * 掩码必须覆盖 base 与 base+(n-1)*step 之间所有会变化的位。
+  * 默认配置曾写 0xff0000：它只保留了高 8 位，而线路 mark 的差异全在 0x1000~0xf000，
+  * 于是 base+i*0x1000 掩码后**完全一样**，ip rule 无法区分线路 —— 所有打标流量
+  * 都会命中优先级最小的那条规则，表现为「负载均衡/多线路」其实只有一条在跑。
+  */
+-function sw__model_mask_auto(base) {
++function sw__model_mask_auto(base, step) {
+ 	let width = 1;
+
+ 	while (width < sw__model_max_ifaces)
+ 		width = width * 2;
+
+-	return sw__model_or(base, (width - 1) * 0x1000);
++	return sw__model_or(base, (width - 1) * step);
+ }
+
+ /* 掩码后各线路的 mark 是否两两不同（不同 -> ip rule 才能各走各的表） */
+-function sw__model_mask_ok(base, mask) {
++function sw__model_mask_ok(base, mask, step) {
+ 	let seen = {};
+
+ 	for (let i = 0; i < sw__model_max_ifaces; i++) {
+-		let v = sw__model_and(base + i * 0x1000, mask);
++		let v = sw__model_and(base + i * step, mask);
+
+ 		if (seen[v] == true)
+ 			return false;
+@@ -355,11 +355,11 @@ function sw__model_mask_ok(base, mask) {
+ }
+
+ /* 某个 mark 掩码后是否等于某条线路的 mark（会被误判为线路流量） */
+-function sw__model_mark_is_line(v, base, mask) {
++function sw__model_mark_is_line(v, base, mask, step) {
+ 	let m = sw__model_and(v, mask);
+
+ 	for (let i = 0; i < sw__model_max_ifaces; i++)
+-		if (sw__model_and(base + i * 0x1000, mask) == m)
++		if (sw__model_and(base + i * step, mask) == m)
+ 			return true;
+
+ 	return false;
+@@ -443,18 +443,24 @@ function sw__model_settings(m, cursor) {
+ 	let s = sw__uci_sec(cursor, "settings", "settings");
+ 	let st = m["settings"];
+
++	let c8 = sw__uci_bool(s, "c8_profile", false);
++	let step = c8 ? 0x01000000 : 0x1000;
++	st["c8_profile"] = c8;
++	st["mark_step"] = step;
+ 	st["enabled"] = sw__uci_bool(s, "enabled", true);
+-	st["ipv6"] = sw__uci_bool(s, "ipv6", true);
++	st["ipv6"] = !c8 && sw__uci_bool(s, "ipv6", true);
+
+-	let mark = sw_hex(sw__uci_str(s, "mark", "0x10000"));
++	/* C8 独占第 24–28 位。16 条线路的最大标记为 0x1f000000，
++	 * 低 24 位保留给其他服务；旧版 UCI 的标记参数不能覆盖此约定。 */
++	let mark = c8 ? 0x10000000 : sw_hex(sw__uci_str(s, "mark", "0x10000"));
+
+ 	if (mark == null || mark <= 0) {
+ 		sw_logx("run", "warn", "settings.mark 非法（期望十六进制，如 0x10000），回退 0x10000");
+ 		mark = 0x10000;
+ 	}
+
+-	let mask = sw_hex(sw__uci_str(s, "mark_mask", "0x1f000"));
+-	let auto_mask = sw__model_mask_auto(mark);
++	let mask = c8 ? 0x1f000000 : sw_hex(sw__uci_str(s, "mark_mask", "0x1f000"));
++	let auto_mask = sw__model_mask_auto(mark, step);
+
+ 	if (mask == null || mask <= 0) {
+ 		sw_logx("run", "warn", sprintf("settings.mark_mask 非法，回退自动推导值 %s", sw_hexstr(auto_mask)));
+@@ -467,22 +473,22 @@ function sw__model_settings(m, cursor) {
+ 	}
+
+ 	/*
+-	 * 掩码必须能区分「线路 mark = base + i*0x1000」。不满足时 ip rule 会退化：
++	 * 掩码必须能区分「线路 mark = base + i*step」。不满足时 ip rule 会退化：
+ 	 * 所有线路的 fwmark 掩码后相同 -> 只有优先级最小的那条规则命中 -> 多线路失效。
+ 	 * 这里直接纠正为自动推导值，并把原因写进日志（旧版本默认 0xff0000 必然触发）。
+ 	 */
+-	if (!sw__model_mask_ok(mark, mask)) {
++	if (!sw__model_mask_ok(mark, mask, step)) {
+ 		sw_logx("policy", "warn", sprintf("settings.mark_mask %s 无法区分线路 mark（%s + i*0x%x 掩码后全部相同，"
+ 		                       + "ip rule 会把所有线路的流量送进同一条表），已自动改用 %s",
+-		                       sw_hexstr(mask), sw_hexstr(mark), 0x1000, sw_hexstr(auto_mask)));
++		                       sw_hexstr(mask), sw_hexstr(mark), step, sw_hexstr(auto_mask)));
+ 		mask = auto_mask;
+
+ 		st["mark_mask_corrected"] = true;
+ 	}
+
+-	/* review m4：最后一条线路的 mark = mark + 15*0x1000 必须仍在 32 位内，
++	/* review m4：最后一条线路的 mark = mark + 15*step 必须仍在 32 位内，
+ 	 * 否则 fwmark 会被内核截断、ip rule 与 nft 打标对不上（表现为“某些线路永远走不通”）。 */
+-	if (mark + (sw__model_max_ifaces - 1) * 0x1000 > 0xffffffff)
++	if (mark + (sw__model_max_ifaces - 1) * step > 0xffffffff)
+ 		sw_logx("balance", "warn", sprintf("settings.mark %s 过大：第 %d 条线路的 fwmark 会溢出 32 位（上限 0xffffffff）",
+ 		                       sw_hexstr(mark), sw__model_max_ifaces));
+
+@@ -543,7 +549,7 @@ function sw__model_settings(m, cursor) {
+ 	}
+
+ 	/* 这个 mark 掩码后会不会正好等于某条线路的 mark（那才会被误判成线路流量） */
+-	if (pm != 0 && sw__model_mark_is_line(pm, mark, mask)) {
++	if (pm != 0 && sw__model_mark_is_line(pm, mark, mask, step)) {
+ 		sw_logx("balance", "warn", sprintf("settings.proxy_mark %s 与某条线路的 mark 在掩码 %s 下相同，可能被本插件误判为线路 mark",
+ 		                       sw_hexstr(pm), sw_hexstr(mask)));
+ 	}
+@@ -578,7 +584,7 @@ function sw__model_settings(m, cursor) {
+ 		if (dup)
+ 			continue;
+
+-		if (sw__model_mark_is_line(v, mark, mask)) {
++		if (sw__model_mark_is_line(v, mark, mask, step)) {
+ 			sw_logx("balance", "warn", sprintf("settings.reserved_marks 中的 %s 与某条线路的 mark 在掩码 %s 下相同，可能被本插件误判为线路 mark",
+ 			                       sw_hexstr(v), sw_hexstr(mask)));
+ 		}
+@@ -749,7 +755,7 @@ function sw__model_settings(m, cursor) {
+  * 落盘策略：自动发现的线路只进内存模型（auto=true），**不写 /etc/config/smartwan**。
+  * 这样开箱即用，又不会让守护进程擅自改用户配置；需要持久化时在「线路」页点「固化」。
+  */
+-function sw__model_fw_nets(cursor) {
++function sw__model_fw_nets(cursor, c8) {
+ 	let out = [];
+ 	let seen = { };
+
+@@ -777,7 +783,7 @@ function sw__model_fw_nets(cursor) {
+
+ 		let zname = sw__lc(sw__trim(sw__uci_str(o, "name", "")));
+
+-		if (length(zname) == 0 || zname == "lan" || zname == "loopback")
++		if ((c8 && zname != "wan") || length(zname) == 0 || zname == "lan" || zname == "loopback")
+ 			return;
+
+ 		let nets = o["network"];
+@@ -794,7 +800,7 @@ function sw__model_fw_nets(cursor) {
+ 			for (let k = 0; k < length(parts); k++) {
+ 				let nm = sw__trim(parts[k]);
+
+-				if (length(nm) == 0 || seen[nm] == true)
++				if ((c8 && nm != "wan" && nm != "wan2") || length(nm) == 0 || seen[nm] == true)
+ 					continue;
+
+ 				seen[nm] = true;
+@@ -1038,6 +1044,7 @@ function sw__model_persist_ifaces(list) {
+
+ function sw__model_ifaces(m, cursor) {
+ 	let st = m["settings"];
++	let c8 = sw_bool(st["c8_profile"]);
+ 	let idx = 0;
+
+ 	let cb = function(sec) {
+@@ -1083,6 +1090,8 @@ function sw__model_ifaces(m, cursor) {
+ 			sw_logx("balance", "warn", sprintf("线路 %s 的 family '%s' 非法，回退 both", name, fam));
+ 			fam = "both";
+ 		}
++		if (c8 && fam == "both")
++			fam = "ipv4";
+
+ 		let method = sw__lc(sw__trim(sw__uci_str(o, "track_method", "tcp")));
+
+@@ -1110,6 +1119,10 @@ function sw__model_ifaces(m, cursor) {
+ 			let c = sw__parse_cidr(raw);
+
+ 			if (c != null) {
++				if (c8 && c["family"] == "v6") {
++					sw_logx("balance", "warn", sprintf("线路 %s 忽略 IPv6 探测目标 '%s'，C8 仅调度 IPv4", name, raw));
++					continue;
++				}
+ 				if ((c["family"] == "v4" && c["prefix"] != 32)
+ 				    || (c["family"] == "v6" && c["prefix"] != 128)) {
+ 					sw_logx("balance", "warn", sprintf("线路 %s 的探测目标 '%s' 是网段而非单个地址，已忽略", name, raw));
+@@ -1148,12 +1161,21 @@ function sw__model_ifaces(m, cursor) {
+ 			op = "auto";
+ 		}
+
++		/* 健康检测把空目标列表视为常在线。C8 不应因目标无效而悄悄绕过探测。 */
++		let enabled = sw__uci_bool(o, "enabled", true);
++		if (c8 && fam == "ipv6")
++			enabled = false;
++		if (c8 && enabled && length(track_raw) > 0 && length(track) == 0) {
++			sw_logx("balance", "warn", sprintf("线路 %s 没有可用的 IPv4 探测目标，暂不参与调度", name));
++			enabled = false;
++		}
++
+ 		let f = {
+ 			index: order,
+ 			name: name,
+ 			network: net,
+ 			label: sw__uci_str(o, "label", ""),
+-			enabled: sw__uci_bool(o, "enabled", true),
++			enabled: enabled,
+ 			family: fam,
+ 			weight: sw__uci_int(o, "weight", 1, 1, 100),
+ 			standby: sw__uci_bool(o, "standby", false),
+@@ -1179,8 +1201,7 @@ function sw__model_ifaces(m, cursor) {
+ 			operator: op,
+ 			operator_resolved: (op == "auto") ? "unknown" : op,
+ 			operator_source: (op == "auto") ? "pending" : "manual",
+-			/* design.md 2：线路 i 的 mark = base + i * 0x1000，表号 = table_start + i */
+-			mark: int(st["mark"]) + order * 0x1000,
++			mark: int(st["mark"]) + order * st["mark_step"],
+ 			table: int(st["table_start"]) + order
+ 		};
+
+@@ -1199,7 +1220,7 @@ function sw__model_ifaces(m, cursor) {
+ 	}
+
+ 	/* ---- 自动发现：防火墙非 lan 区域里、配置还没覆盖到的接口 ---- */
+-	let fw_nets = sw__model_fw_nets(cursor);
++	let fw_nets = sw__model_fw_nets(cursor, c8);
+
+ 	if (length(fw_nets) == 0)
+ 		return;
+@@ -1222,7 +1243,7 @@ function sw__model_ifaces(m, cursor) {
+ 	for (let i = 0; i < length(fw_nets); i++) {
+ 		let net = fw_nets[i];
+
+-		if (netmap[net] == true)
++		if (netmap[net] == true || (c8 && type(m["byName"][net]) == "object"))
+ 			continue;
+
+ 		/* 逻辑名要合规：后续会用在 nft 集合名与策略引用上 */
+@@ -1248,6 +1269,10 @@ function sw__model_ifaces(m, cursor) {
+ 			else if (info["v6"] == true && info["v4"] != true)
+ 				fam = "ipv6";
+ 		}
++		if (c8 && fam == "ipv6")
++			continue;
++		if (c8)
++			fam = "ipv4";
+
+ 		let f = {
+ 			index: idx,
+@@ -1278,7 +1303,7 @@ function sw__model_ifaces(m, cursor) {
+ 			operator: "auto",
+ 			operator_resolved: "unknown",
+ 			operator_source: "pending",
+-			mark: int(st["mark"]) + idx * 0x1000,
++			mark: int(st["mark"]) + idx * st["mark_step"],
+ 			table: int(st["table_start"]) + idx,
+ 			/* 首次：直接固化（auto=false）；非首次：标 auto，UI 显示「自动发现」面板供手动固化 */
+ 			auto: !first_run,
+@@ -1600,6 +1625,7 @@ function sw_model_openbox_policies(m) {
+ 		return out;
+
+ 	let o = sw__obj(m["openbox"]);
++	let c8 = sw_bool(sw__obj(m["settings"])["c8_profile"]);
+
+ 	if (!sw_bool(o["enabled"]) || !sw_bool(o["auto_policy"]))
+ 		return out;
+@@ -1636,7 +1662,7 @@ function sw_model_openbox_policies(m) {
+ 			sw__push(fams, { fam: "v4", family: "ipv4", dst: dst4,
+ 			                 target: s["target4"], raw: s["line4"] });
+
+-		if (length(s["target6"]) > 0 && (length(dst6) > 0 || length(domains) > 0))
++		if (!c8 && length(s["target6"]) > 0 && (length(dst6) > 0 || length(domains) > 0))
+ 			sw__push(fams, { fam: "v6", family: "ipv6", dst: dst6,
+ 			                 target: s["target6"], raw: s["line6"] });
+
+@@ -2487,7 +2513,6 @@ function sw__model_policies(m, cursor) {
+ 			enabled: sw__uci_bool(o, "enabled", true),
+ 			priority: sw__uci_int(o, "priority", 100, 1, 9999),
+ 			label: sw__uci_str(o, "label", ""),
+-			/* 地址族必选二选一；both 已废弃（一条策略只有一个 target，双栈必须拆两条） */
+ 			family: sw__model_family_norm(o, name),
+ 			src_ip: sw__uci_list(o, "src_ip", []),
+ 			src_mac: sw__uci_list(o, "src_mac", []),
+@@ -2504,6 +2529,14 @@ function sw__model_policies(m, cursor) {
+ 			/* schedule（design 3.4）：v1 预留字段，读取时直接忽略 */
+ 		};
+
++		/* 只在 C8 模式解析独立池。保留“有配置但候选无效”和“未设置”的区别。 */
++		if (sw_bool(m["settings"]["c8_profile"]) && p["target"] == "balance"
++		    && o["members"] != null && length(o["members"]) > 0) {
++			p["members"] = sw__uci_list(o, "members", []);
++			p["pool_mode"] = sw__lc(sw__trim(sw__uci_str(o, "pool_mode", "weighted")));
++			p["offline_action"] = sw__lc(sw__trim(sw__uci_str(o, "offline_action", "main")));
++		}
++
+ 		sw__push(raw, p);
+ 	};
+
+@@ -2748,6 +2781,8 @@ function sw_model_load(status) {
+ 		settings: {
+ 			enabled: true,
+ 			ipv6: true,
++			c8_profile: false,
++			mark_step: 0x1000,
+ 			mark: 0x10000,
+ 			mark_mask: 0x1f000,
+ 			table_start: 100,
+@@ -3051,6 +3086,7 @@ function sw_model_effective(m, status) {
+  *   [ { name, priority, seq, label, target, kind, iface, counter,
+  *       src4:[], src6:[], dst4:[], dst6:[], mac:[], domain:[],
+  *       src_iface:[], match_geo, protos:[], sport, dport, synthetic } ]
++ *   C8 独立池另含 members、pool_mode、offline_action 及按最终顺序分配的 pool_chain。
+  *   kind: "iface" | "balance" | "block" | "main" | "proxy"（design-v2 2.5）
+  *   match_geo: "" | "cn" | "not_cn" | "telecom" | "unicom" | "mobile" | "cernet"
+  *   synthetic: true 表示 geo.cn_direct=1 时自动生成的内置分流规则（固定排在最后）
+@@ -3068,6 +3104,7 @@ function sw_model_policy_targets(m) {
+ 		return out;
+
+ 	let byName = sw__obj(m["byName"]);
++	let c8 = sw_bool(sw__obj(m["settings"])["c8_profile"]);
+
+ 	for (let i = 0; i < length(pols); i++) {
+ 		let p = pols[i];
+@@ -3080,6 +3117,9 @@ function sw_model_policy_targets(m) {
+ 		if (!sw_bool(p["enabled"]))
+ 			continue;
+
++		if (c8 && p["family"] == "ipv6")
++			continue;
++
+ 		/* target 归一化 */
+ 		let target = (type(p["target"]) == "string") ? p["target"] : "balance";
+ 		let rt = sw__model_resolve_target(byName, target);
+@@ -3248,7 +3288,7 @@ function sw_model_policy_targets(m) {
+ 			priority: int(p["priority"]),
+ 			seq: int(p["seq"]),
+ 			label: (type(p["label"]) == "string") ? p["label"] : "",
+-			family: (type(p["family"]) == "string") ? p["family"] : "both",
++			family: c8 ? "ipv4" : ((type(p["family"]) == "string") ? p["family"] : "both"),
+ 			target: target,
+ 			kind: kind,
+ 			iface: iface,
+@@ -3267,6 +3307,42 @@ function sw_model_policy_targets(m) {
+ 			synthetic: false
+ 		};
+
++		if (c8 && kind == "balance" && p["members"] != null) {
++			let mode = p["pool_mode"] == null ? "weighted" : p["pool_mode"];
++			let action = p["offline_action"] == null ? "main" : p["offline_action"];
++			let members = p["members"];
++			let keep = [];
++			let seen = {};
++
++			/* 配置错误时仍生成独立链，避免越过策略转到全局调度。 */
++			if ((mode != "weighted" && mode != "failover") ||
++			    (action != "main" && action != "block") || type(members) != "array") {
++				sw_logx("policy", "warn", sprintf("策略 %s 的候选线路配置无效，按离线处理", name));
++				members = [];
++				mode = "weighted";
++				if (action != "main" && action != "block")
++					action = "block";
++			}
++
++			/* 此处只筛选静态配置，在线状态和主备关系由 nft 按池独立计算。 */
++			for (let j = 0; j < length(members); j++) {
++				let nm = type(members[j]) == "string" ? sw__trim(members[j]) : "";
++				if (seen[nm] == true)
++					continue;
++				seen[nm] = true;
++				let line = byName[nm];
++				if (length(nm) == 0 || type(line) != "object" || !sw_bool(line["enabled"]) ||
++				    (line["family"] != "ipv4" && line["family"] != "both")) {
++					sw_logx("policy", "warn", sprintf("策略 %s 忽略未定义、未启用或不支持 IPv4 的候选线路 '%s'", name, nm));
++					continue;
++				}
++				sw__push(keep, nm);
++			}
++			np["members"] = keep;
++			np["pool_mode"] = mode;
++			np["offline_action"] = action;
++		}
++
+ 		sw__push(out, np);
+ 	}
+
+@@ -3280,6 +3356,10 @@ function sw_model_policy_targets(m) {
+ 	 * 用户写的「某域名/某 IP 走某条线」永远轮不到 —— 域名的线路分配看起来完全不生效。
+ 	 */
+ 	let user = sw__sort_by_priority(out);
++	for (let i = 0; i < length(user); i++) {
++		if (type(user[i]["members"]) == "array")
++			user[i]["pool_chain"] = "pool_" + i;
++	}
+
+ 	/* v3：订阅策略排在所有用户策略之后、内置 GEO 兜底之前。
+ 	 * 用户手写的同名目标策略优先；订阅策略只是把代理服务器地址固定到所选出口。 */
+@@ -3371,6 +3451,9 @@ function sw_model_geo_split(m) {
+ 	if (type(b4) == "object")
+ 		sw__push(out, b4);
+
++	if (sw_bool(settings["c8_profile"]))
++		return out;
++
+ 	let b6 = mk("geo_not_cn6", 60, -1, "内置：非国内分流（IPv6）", "not_cn", geo["cn_fallback_target6"], "ipv6");
+
+ 	if (type(b6) == "object")
+diff --git a/smartwan/files/usr/share/smartwan/nft.uc b/smartwan/files/usr/share/smartwan/nft.uc
+index 29109df687820b40fd378f9d8dbb07e62ba10ca6..74cfa77d1b65c4e571aa5439a4be128caccbae7e 100644
+--- a/smartwan/files/usr/share/smartwan/nft.uc
++++ b/smartwan/files/usr/share/smartwan/nft.uc
+@@ -537,7 +537,7 @@ function sw__nft_build_ctx(m, status, opts) {
+ 		mode: router ? ((type(bal["mode"]) == "string") ? bal["mode"] : "hash") : "failover",
+ 		balance_enabled: sw_bool(bal["enabled"]),
+ 		default_balance: (settings["default_target"] == "balance"),
+-		respect_foreign_mark: sw_bool(settings["respect_foreign_mark"]),
++		respect_foreign_mark: sw_bool(settings["c8_profile"]) || sw_bool(settings["respect_foreign_mark"]),
+ 		op_priority: sw__nft_op_priority(m),
+ 		geo: {
+ 			enabled: sw_bool(geoc["enabled"]),
+@@ -625,7 +625,7 @@ function sw__nft_sets(ctx) {
+ 		/* 订阅策略（agg_only）：所有订阅域名共用一个聚合集合。
+ 		 * 500 个节点若逐域名建集合/规则会产生上千个 set + rule，低端路由器扛不住；
+ 		 * 订阅出口只需要「这些服务器地址走哪条线」，聚合完全够用。 */
+-		if (sw_bool(p["agg_only"]))
++		if (sw_bool(p["agg_only"]) || ctx["settings"]["c8_profile"])
+ 			continue;
+
+ 		/* 每个域名独立集合（供逐域名计数器） */
+@@ -694,6 +694,26 @@ function sw__nft_member_devs(m, eff, status) {
+
+ /* ------------------------------------------------------------------ 调度规则 */
+
++/* C8 只接管无外部标记的 LAN 包。用每条线路的常量更新 conntrack，
++ * 保留 OAF 等使用的位，避免要求内核支持两个动态寄存器的按位运算。 */
++function sw__nft_save(ctx) {
++	return ctx["settings"]["c8_profile"] ? "goto save_mark" : "ct mark set meta mark return";
++}
++
++function sw__nft_save_lines(ctx) {
++	let lines = [];
++	let all = ctx["eff"]["all"];
++
++	for (let i = 0; i < length(all); i++) {
++		let f = all[i];
++		if (!sw_bool(f["enabled"]) || f["family"] == "ipv6")
++			continue;
++		let mark = sw_hexstr(int(f["mark"]));
++		sw__push(lines, "meta mark " + mark + " ct mark set (ct mark & 0xe0ffffff) | " + mark + " return");
++	}
++	return lines;
++}
++
+ /* 单组线路的加权/哈希调度规则（挑一条线路打 mark 并粘住会话） */
+ function sw__nft_weight_lines(ctx, list, flavor) {
+ 	let out = { any: [], v4: [], v6: [] };
+@@ -735,18 +755,18 @@ function sw__nft_weight_lines(ctx, list, flavor) {
+
+ 		/* 单线路/权重约简为 1：直接赋 mark，避免 numgen/jhash mod 1 被 nft 拒绝 */
+ 		if (int(p["mod"]) <= 1) {
+-			sw__push(dst, sprintf("meta nfproto %s meta mark set %s ct mark set meta mark return",
+-			                      nfproto, sw_hexstr(int(sub[0]["mark"]))));
++			sw__push(dst, sprintf("meta nfproto %s meta mark set %s %s",
++			                      nfproto, sw_hexstr(int(sub[0]["mark"])), sw__nft_save(ctx)));
+ 			return;
+ 		}
+
+ 		if (flavor == "hash") {
+-			sw__push(dst, sprintf("meta nfproto %s meta mark set %s map %s ct mark set meta mark return",
+-			                      nfproto, sw__nft_hash_expr((nfproto == "ipv6") ? "v6" : "v4", int(p["mod"])), m));
++			sw__push(dst, sprintf("meta nfproto %s meta mark set %s map %s %s",
++			                      nfproto, sw__nft_hash_expr((nfproto == "ipv6") ? "v6" : "v4", int(p["mod"])), m, sw__nft_save(ctx)));
+ 		}
+ 		else {
+-			sw__push(dst, sprintf("meta nfproto %s meta mark set numgen random mod %d map %s ct mark set meta mark return",
+-			                      nfproto, int(p["mod"]), m));
++			sw__push(dst, sprintf("meta nfproto %s meta mark set numgen random mod %d map %s %s",
++			                      nfproto, int(p["mod"]), m, sw__nft_save(ctx)));
+ 		}
+ 	};
+
+@@ -805,7 +825,7 @@ function sw__nft_operator_lines(ctx) {
+
+ 		if (length(members) == 1) {
+ 			let markstr = sw_hexstr(int(members[0]["mark"]));
+-			let body = "meta mark set " + markstr + " ct mark set meta mark return";
++			let body = "meta mark set " + markstr + " " + sw__nft_save(ctx);
+ 			let c4 = "ip daddr @isp_" + op + "_v4";
+
+ 			sw__push(lines, c4 + " " + body);
+@@ -818,8 +838,8 @@ function sw__nft_operator_lines(ctx) {
+
+ 		let plan = sw__nft_weight_plan(members);
+ 		let mapstr = sw__nft_map_literal(members, plan);
+-		let body = sprintf("meta mark set numgen random mod %d map %s ct mark set meta mark return",
+-		                   plan["mod"], mapstr);
++		let body = sprintf("meta mark set numgen random mod %d map %s %s",
++		                   plan["mod"], mapstr, sw__nft_save(ctx));
+
+ 		sw__push(lines, "ip daddr @isp_" + op + "_v4 " + body);
+
+@@ -855,7 +875,7 @@ function sw__nft_failover_lines(ctx) {
+
+ 	/* 可用线路按 index 排序（model.uc 保证），第一条即“当前最优”，其后为 backup 次序 */
+ 	sw__push(out["any"], "meta mark set " + sw_hexstr(int(list[0]["mark"]))
+-	                     + " ct mark set meta mark return");
++	                     + " " + sw__nft_save(ctx));
+
+ 	return out;
+ }
+@@ -935,6 +955,44 @@ function sw__nft_sched_lines(ctx) {
+ 	return lines;
+ }
+
++/* 独立策略池按本策略的成员顺序选择，不受全局 members 和 standby 筛选结果影响。 */
++function sw__nft_pool_lines(ctx, p) {
++	if (!ctx["eff"]["enabled"] || !ctx["balance_enabled"])
++		return ["return"];
++
++	let active = [], spare = [];
++	let names = p["members"];
++	for (let i = 0; i < length(names); i++) {
++		let f = ctx["eff"]["byName"][names[i]];
++		if (type(f) != "object" || !sw_bool(f["enabled"]) || f["family"] == "ipv6"
++		    || f["state"] == "offline" || f["state"] == "disabled")
++			continue;
++		if (ctx["m"]["override"] == f["name"])
++			return sw__nft_weight_lines(ctx, [f], "weighted")["v4"];
++		sw__push(sw_bool(f["standby"]) ? spare : active, f);
++	}
++
++	let use = length(active) ? active : spare;
++	if (!length(use))
++		return [p["offline_action"] == "block" ? "drop" : "return"];
++	if (p["pool_mode"] == "failover")
++		use = [use[0]];
++	return sw__nft_weight_lines(ctx, use, "weighted")["v4"];
++}
++
++/* 全量生成与健康刷新使用同一组调度链。save_mark 只依赖配置，不随状态变化。 */
++function sw__nft_schedulers(ctx) {
++	let chains = [{ name: "sched", lines: sw__nft_sched_lines(ctx) }];
++	let pols = ctx["policies"];
++
++	for (let i = 0; i < length(pols); i++) {
++		let p = pols[i];
++		if (ctx["router"] && p["pool_chain"] != null)
++			sw__push(chains, { name: p["pool_chain"], lines: sw__nft_pool_lines(ctx, p) });
++	}
++	return chains;
++}
++
+ /* ------------------------------------------------------------------ 策略规则 */
+
+ /* match_geo -> 集合名（design-v2 3.1 命名：cn_<fam> / isp_<op>_<fam>） */
+@@ -951,7 +1009,7 @@ function sw__nft_geo_setname(geoq, fam) {
+  *   proxy   -> proxy_mark 为 0 时只 return（交给代理插件自己的规则）；
+  *              否则打 proxy_mark（design-v2 2.1 / 3.4）
+  *   <线路>  -> meta mark set <mark> ct mark set meta mark return
+- *   balance -> mode=router 时 jump sched；failover 时内联固定调度规则
++ *   balance -> mode=router 时 goto sched；failover 时内联固定调度规则
+  */
+ function sw__nft_target_stmts(ctx, p, fam, markstr) {
+ 	let kind = p["kind"];
+@@ -985,7 +1043,8 @@ function sw__nft_target_stmts(ctx, p, fam, markstr) {
+ 		}
+
+ 		sw__push(stmts, "meta mark set " + sw_hexstr(pm));
+-		sw__push(stmts, "ct mark set meta mark");
++		if (!ctx["settings"]["c8_profile"])
++			sw__push(stmts, "ct mark set meta mark");
+ 		sw__push(stmts, "return");
+ 		return stmts;
+ 	}
+@@ -997,20 +1056,18 @@ function sw__nft_target_stmts(ctx, p, fam, markstr) {
+ 		}
+
+ 		sw__push(stmts, "meta mark set " + markstr);
+-		sw__push(stmts, "ct mark set meta mark");
+-		sw__push(stmts, "return");
++		sw__push(stmts, sw__nft_save(ctx));
+ 		return stmts;
+ 	}
+
+ 	/* balance */
++	if (ctx["router"] && p["pool_chain"] != null)
++		return ["goto " + p["pool_chain"]];
++
+ 	if (ctx["router"]) {
+-		/*
+-		 * jump 是终结语句：后面**不能**再跟 return。
+-		 * 真机踩到：nft 报 "Statement after terminal statement has no effect"，
+-		 * 整个 ruleset 应用失败 —— 结果是这条 balance 策略的集合与规则全都没建起来，
+-		 * 而且其它策略看起来也一起失效（因为事务整体失败并回滚）。
+-		 */
+-		sw__push(stmts, "jump sched");
++		/* 首次命中即停。用 jump 时，sched 返回后还会继续匹配后续策略，
++		 * 甚至在链尾再次调度。goto 不保留返回此链的位置。 */
++		sw__push(stmts, "goto sched");
+ 		return stmts;
+ 	}
+
+@@ -1025,11 +1082,7 @@ function sw__nft_target_stmts(ctx, p, fam, markstr) {
+ 		sw__push(stmts, "return");
+ 	}
+
+-	if (length(stmts) == 0)
+-		sw__push(stmts, "return");
+-	else if (sw__trim(stmts[length(stmts) - 1]) != "return")
+-		sw__push(stmts, "return");
+-
++	/* 内联语句已经以 return 或 goto 结束，不能再追加 verdict。 */
+ 	return stmts;
+ }
+
+@@ -1114,7 +1167,7 @@ function sw__nft_policy_lines(ctx, p, chain) {
+ 	if (length(src4) == 0 && length(src6) > 0)
+ 		v4_ok = false;
+
+-	if (length(dst4) == 0 && length(dst6) > 0)
++	if (length(dst4) == 0 && length(dst6) > 0 && !(settings["c8_profile"] && length(domains)))
+ 		v4_ok = false;
+
+ 	if (length(src6) == 0 && length(src4) > 0)
+@@ -1322,8 +1375,8 @@ function sw__nft_policy_lines(ctx, p, chain) {
+ 					sw__push(conds, ((f == "v4") ? "ip daddr " : "ip6 daddr ") + sw__nft_addrset(dstF));
+
+ 				if (dv == "domain") {
+-					/* 订阅策略：一个订阅的域名共用一个聚合集合，只出一条规则 */
+-					if (sw_bool(p["agg_only"])) {
++					/* dnsmasq 只填充策略级集合。字面 IP 仍走上面的独立匹配分支。 */
++					if (sw_bool(p["agg_only"]) || settings["c8_profile"]) {
+ 						let dconds = [];
+
+ 						for (let ci = 0; ci < length(conds); ci++)
+@@ -1803,6 +1856,16 @@ function sw__nft_chain_lines(ctx, chain) {
+ 	let settings = ctx["settings"];
+
+ 	/* 0) design-v2 9.2：保留 mark / FakeIP 前置保护（最前，先于 ct mark 恢复） */
++	if (settings["c8_profile"]) {
++		if (chain == "out")
++			return ["return"];
++		sw__push(lines, "meta nfproto != ipv4 return");
++		sw__push(lines, "iifname != \"br-lan\" return");
++		sw__push(lines, "meta mark != 0x0 return");
++		sw__push(lines, "fib daddr oifname \"tailscale0\" return");
++		sw__push(lines, "ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } return");
++	}
++
+ 	let protect = sw__nft_protect_lines(ctx);
+
+ 	for (let i = 0; i < length(protect); i++)
+@@ -1830,15 +1893,21 @@ function sw__nft_chain_lines(ctx, chain) {
+ 			sw__push(lines, "oifname != { " + sw__join(devs, ", ") + " } return");
+ 	}
+
+-	/* 1) 已建会话：从 conntrack 恢复 mark（含回程包） */
+-	sw__push(lines, sw__nft_mask_expr(ctx, "ct mark") + " != 0x0 meta mark set ct mark return");
++	if (settings["c8_profile"]) {
++		let field = sw__nft_mask_expr(ctx, "ct mark");
++		sw__push(lines, field + " != 0x0 meta mark set " + field + " return");
++	}
++	else {
++		/* 1) 已建会话：从 conntrack 恢复 mark（含回程包） */
++		sw__push(lines, sw__nft_mask_expr(ctx, "ct mark") + " != 0x0 meta mark set ct mark return");
+
+-	/* 2) 已打过本插件 mark 的包不重复处理 */
+-	sw__push(lines, sw__nft_mask_expr(ctx, "meta mark") + " != 0x0 return");
++		/* 2) 已打过本插件 mark 的包不重复处理 */
++		sw__push(lines, sw__nft_mask_expr(ctx, "meta mark") + " != 0x0 return");
+
+-	/* 3) design-v2 3.3：别人的 mark（respect_foreign_mark=1）一律不碰，保护代理插件 */
+-	if (ctx["respect_foreign_mark"])
+-		sw__push(lines, "meta mark != 0x0 return");
++		/* 3) design-v2 3.3：别人的 mark（respect_foreign_mark=1）一律不碰，保护代理插件 */
++		if (ctx["respect_foreign_mark"])
++			sw__push(lines, "meta mark != 0x0 return");
++	}
+
+ 	/* out 链：路由器自身从成员线路设备直接发出的控制面流量不参与选线 */
+ 	if (chain == "out") {
+@@ -1946,7 +2015,7 @@ function sw__nft_generate(ctx) {
+
+ 	let pre = sw__nft_chain_lines(ctx, "pre");
+ 	let out = sw__nft_chain_lines(ctx, "out");
+-	let sched = sw__nft_sched_lines(ctx);
++	let chains = sw__nft_schedulers(ctx);
+ 	let prio = sw__nft_chain_prio(ctx);
+
+ 	sw__push(lines, "\tchain pre {");
+@@ -1961,7 +2030,7 @@ function sw__nft_generate(ctx) {
+ 	sw__push(lines, "\t\ttype route hook output priority " + prio + "; policy accept;");
+
+ 	/* 自建解析的 DNS 出接口守卫必须排在最前面（先打标再谈其它处置） */
+-	let dguard = sw__nft_dns_guard(ctx);
++	let dguard = ctx["settings"]["c8_profile"] ? [] : sw__nft_dns_guard(ctx);
+
+ 	for (let i = 0; i < length(dguard); i++)
+ 		sw__push(lines, "\t\t" + dguard[i]);
+@@ -1971,12 +2040,16 @@ function sw__nft_generate(ctx) {
+
+ 	sw__push(lines, "\t}");
+
+-	sw__push(lines, "\tchain sched {");
+-
+-	for (let i = 0; i < length(sched); i++)
+-		sw__push(lines, "\t\t" + sched[i]);
++	if (ctx["settings"]["c8_profile"])
++		sw__push(chains, { name: "save_mark", lines: sw__nft_save_lines(ctx) });
+
+-	sw__push(lines, "\t}");
++	for (let i = 0; i < length(chains); i++) {
++		let chain = chains[i];
++		sw__push(lines, "\tchain " + chain["name"] + " {");
++		for (let j = 0; j < length(chain["lines"]); j++)
++			sw__push(lines, "\t\t" + chain["lines"][j]);
++		sw__push(lines, "\t}");
++	}
+
+ 	sw__push(lines, "}");
+
+@@ -2002,23 +2075,19 @@ function sw__nft_generate_sched(ctx) {
+ 	sw__push(lines, "# smartwan sched 链增量更新 —— 健康状态变化时只刷新调度规则，不触碰 GEO 集合");
+ 	sw__push(lines, sprintf("# balance.mode=%s 调度线路=%d 变体=%s/inc=%s",
+ 	                        ctx["mode"], length(eff["list"]), ctx["opts"]["ops"], ctx["opts"]["inc"]));
+-	sw__push(lines, "flush chain inet smartwan sched");
+-
+-	let sched = sw__nft_sched_lines(ctx);
+-
+-	for (let i = 0; i < length(sched); i++) {
+-		let l = sched[i];
+-
+-		if (length(l) == 0)
+-			continue;
+-
+-		/* 注释行（# 开头）保留为注释，不进 add rule */
+-		if (substr(trim(l), 0, 1) == "#") {
+-			sw__push(lines, trim(l));
+-			continue;
++	let chains = sw__nft_schedulers(ctx);
++	for (let i = 0; i < length(chains); i++) {
++		let chain = chains[i];
++		sw__push(lines, "flush chain inet smartwan " + chain["name"]);
++		for (let j = 0; j < length(chain["lines"]); j++) {
++			let rule = trim(chain["lines"][j]);
++			if (length(rule) == 0)
++				continue;
++			if (substr(rule, 0, 1) == "#")
++				sw__push(lines, rule);
++			else
++				sw__push(lines, "add rule inet smartwan " + chain["name"] + " " + rule);
+ 		}
+-
+-		sw__push(lines, "add rule inet smartwan sched " + trim(l));
+ 	}
+
+ 	return sw__join(lines, "\n") + "\n";
+diff --git a/smartwan/files/usr/share/smartwan/route.uc b/smartwan/files/usr/share/smartwan/route.uc
+index b2ab5a5e0d8b9fb540843c4d8b7aaef392895d5d..06cecb220137bdfc123da72da93f9b7cf88c8ac7 100644
+--- a/smartwan/files/usr/share/smartwan/route.uc
++++ b/smartwan/files/usr/share/smartwan/route.uc
+@@ -20,7 +20,7 @@
+  *   sw_route_status(network)      -> { up, dev, src4, gw4, src6, gw6 }
+  *   sw_route_apply(m, status)     -> { applied:[record...], errors:[...], rule_priority:N }
+  *   sw_route_cleanup(applied)     -> { removed:[...], errors:[...] }
+- *   sw_route_flush_conntrack(mark)-> { ok, mode:"mark"|"all", errors:[...] }
++ *   sw_route_flush_conntrack(mark, mask, c8) -> { ok, mode:"mark", errors:[...] }
+  *
+  * applied 记录形状（同时也是 applied.json.ifaces 的值）：
+  *   { name, network, index, mark:"0x10000", mask:"0xff0000", table:100, prio:100,
+@@ -518,6 +518,147 @@ function sw__route_records(applied) {
+ 	return map;
+ }
+
++/* C8 只管理自己登记的 IPv4 规则和默认路由。协议号用于精确删除，
++ * 不能单凭表号或协议号认领现有路由。 */
++function sw__route_c8_owned(r) {
++	if (type(r) != "object" || r.c8_profile != true ||
++	    type(r.index) != "int" || r.index < 0 || r.index >= 16 ||
++	    type(r.table) != "int" || r.table < 1 || r.table == 52 ||
++	    (r.table >= 253 && r.table <= 255) || r.table > 2000000015 ||
++	    type(r.prio) != "int" || r.prio <= 0 || r.v6 != null ||
++	    r.mask != "0x1f000000" || r.mark != sw_hexstr(0x10000000 + r.index * 0x01000000))
++		return false;
++	let v = r.v4;
++	return v == null || (type(v) == "object" && sw__is_token(v.dev) &&
++		sw__norm_v4(v.gw) != null && (v.src == null || sw__norm_v4(v.src) != null));
++}
++
++function sw__route_c8_spec(r, rule) {
++	if (rule)
++		return "fwmark " + r.mark + "/" + r.mask + " table " + r.table + " priority " + r.prio + " protocol 242";
++	let v = r.v4;
++	return "default via " + sw__norm_v4(v.gw) + " dev " + v.dev + " table " + r.table +
++		" proto 242" + (v.src == null ? "" : " src " + sw__norm_v4(v.src));
++}
++
++/* 先对所有目标表做只读检查。已有记录也必须和内核一致，额外规则、
++ * 额外前缀、同表异主或无法读表均中止。空 FIB 表在 ip-full 下可能返回非零。 */
++function sw__route_c8_check(table, old, rules) {
++	let owner = sw__route_c8_owned(old) && old.v4 != null;
++	let found = { rule: false, route: false };
++	for (let i = 0; i < length(rules); i++) {
++		let t = sw__split_ws(rules[i]);
++		for (let j = 0; j + 1 < length(t); j++) {
++			if ((t[j] != "lookup" && t[j] != "table") || t[j + 1] != "" + table)
++				continue;
++			if (!owner || found.rule || j != 5 || t[0] != "" + old.prio + ":" ||
++			    t[1] != "from" || (t[2] != "all" && t[2] != "0.0.0.0/0") || t[3] != "fwmark" ||
++			    t[4] != old.mark + "/" + old.mask ||
++			    !(length(t) == 7 || (length(t) == 9 && (t[7] == "proto" || t[7] == "protocol") && t[8] == "242")))
++				return null;
++			found.rule = true;
++		}
++	}
++	let routes = sw_run("ip -4 -N -o route show table " + table, 10);
++	if (type(routes) != "object" || type(routes.out) != "string")
++		return null;
++	if (routes.code != 0)
++		return sw__contains(routes.out, "FIB table does not exist") ? found : null;
++	let line = join(" ", sw__split_ws(routes.out));
++	if (length(line) == 0)
++		return found;
++	if (!owner)
++		return null;
++	let v = old.v4;
++	let want = "default via " + v.gw + " dev " + v.dev + " proto 242" + (v.src == null ? "" : " src " + v.src);
++	if (line != want && line != want + " linkdown")
++		return null;
++	found.route = true;
++	return found;
++}
++
++/* 全部检查通过才增删，重复下发不重建规则。用 add 而非 replace，防止
++ * 检查后别的服务抢占表时覆盖其默认路由。局部失败按已成功的步骤反向撤销。 */
++function sw__route_c8_apply(plan, oldmap, path, res) {
++	let r = sw_run("ip -4 -N -o rule show", 10);
++	if (type(r) != "object" || r.code != 0 || type(r.out) != "string" || !length(trim(r.out))) {
++		sw__push(res.errors, "无法检查 IPv4 规则，停止下发");
++		return res;
++	}
++	let rules = split(r.out, "\n");
++	let tables = {};
++	let old_names = sw__keys(oldmap);
++	for (let i = 0; i < length(old_names); i++) {
++		let o = oldmap[old_names[i]];
++		if (!sw__route_c8_owned(o) || tables[o.table] != null) {
++			sw__push(res.errors, "旧路由记录不属于 C8 或表号重复，请先检查历史配置");
++			return res;
++		}
++		tables[o.table] = { old: o, next: null };
++	}
++	let names = sw__keys(plan);
++	for (let i = 0; i < length(names); i++) {
++		let e = plan[names[i]];
++		e.c8_profile = true;
++		if (!sw__route_c8_owned(e)) {
++			sw__push(res.errors, "C8 线路参数无效或表号受保护：" + e.table);
++			return res;
++		}
++		if (tables[e.table] == null)
++			tables[e.table] = { old: null, next: null };
++		if (tables[e.table].next != null) {
++			sw__push(res.errors, "C8 路由表号重复：" + e.table);
++			return res;
++		}
++		tables[e.table].next = e;
++	}
++	let ids = sw__keys(tables);
++	let changes = [];
++	for (let i = 0; i < length(ids); i++) {
++		let pair = tables[ids[i]];
++		let live = sw__route_c8_check(ids[i], pair.old, rules);
++		if (live == null) {
++			sw__push(res.errors, "IPv4 路由表 " + ids[i] + " 已占用或无法核实，停止下发");
++			return res;
++		}
++		let up = pair.next != null && pair.next.v4 != null;
++		let old_rule = live.rule ? sw__route_c8_spec(pair.old, true) : null;
++		let new_rule = up ? sw__route_c8_spec(pair.next, true) : null;
++		let old_rt = live.route ? sw__route_c8_spec(pair.old, false) : null;
++		let new_rt = up ? sw__route_c8_spec(pair.next, false) : null;
++		if (old_rule != null && old_rule != new_rule)
++			sw__push(changes, { kind: "rule", add: false, spec: old_rule });
++		if (old_rt != null && old_rt != new_rt)
++			sw__push(changes, { kind: "route", add: false, spec: old_rt });
++		if (new_rt != null && new_rt != old_rt)
++			sw__push(changes, { kind: "route", add: true, spec: new_rt });
++		if (new_rule != null && new_rule != old_rule)
++			sw__push(changes, { kind: "rule", add: true, spec: new_rule });
++	}
++	let undo = [];
++	for (let i = 0; i < length(changes); i++) {
++		let op = changes[i];
++		let pre = "ip -4 " + op.kind;
++		if (!sw__exec_ok(pre + (op.add ? " add " : " del ") + op.spec, res.errors, "C8 更新 IPv4 " + op.kind, 15))
++			break;
++		sw__push(undo, pre + (op.add ? " del " : " add ") + op.spec);
++	}
++	if (!length(res.errors) && !sw_write_json(path, {
++		updated: sw_mono(), settings: { mark_mask: "0x1f000000", ipv6: false, rule_priority: res.rule_priority },
++		ifaces: plan, proxy_rules: [], policy_rules: []
++	}))
++		sw__push(res.errors, "写入 " + path + " 失败");
++	if (length(res.errors)) {
++		for (let j = length(undo) - 1; j >= 0; j--)
++			sw__exec_ok(undo[j], res.errors, "C8 撤销 IPv4 路由改动", 15);
++		return res;
++	}
++	for (let i = 0; i < length(names); i++)
++		if (plan[names[i]].v4 != null)
++			sw__push(res.applied, plan[names[i]]);
++	return res;
++}
++
+ /* 清掉一条历史记录对应的 rule 与路由表（各地址族独立，失败忽略） */
+ function sw__route_drop_record(rec, errors, removed) {
+ 	let table = int(rec["table"]);
+@@ -526,6 +667,21 @@ function sw__route_drop_record(rec, errors, removed) {
+ 	let name = (type(rec["name"]) == "string") ? rec["name"] : "?";
+ 	let prio = int(rec["prio"]);
+
++	/* 缺少所有权字段的旧 C8 记录也不能回退到整表清理。 */
++	if (rec.c8_profile == true || maskstr == "0x1f000000") {
++		if (!sw__route_c8_owned(rec)) {
++			sw__push(errors, "C8 旧记录无效，跳过清理：" + name);
++			return;
++		}
++		if (rec.v4 != null) {
++			sw__exec_quiet("ip -4 rule del " + sw__route_c8_spec(rec, true), 10);
++			sw__exec_quiet("ip -4 route del " + sw__route_c8_spec(rec, false), 10);
++		}
++		if (type(removed) == "array")
++			sw__push(removed, name);
++		return;
++	}
++
+ 	if (!(prio > 0))
+ 		prio = table;
+
+@@ -851,13 +1007,19 @@ function sw_route_apply(m, status) {
+
+ 	/* 先回收本表段内的遗留规则，否则旧 mask 的规则会继续抢在计划前面命中；
+ 	   同时它必须在优先级扫描之前跑，否则本插件自己的老规则会被当成"别人占用"而让基数漂移 */
+-	sw__route_gc_rules(tstart, 16, null);
++	let c8 = sw_bool(settings["c8_profile"]);
++	if (!c8)
++		sw__route_gc_rules(tstart, 16, null);
+
+ 	let scan = sw__route_prio_scan(maskstr, tstart);
+ 	let pick = sw__route_prio_pick(prio_base, 16, scan["occupied"]);
+ 	let rule_base = int(pick["base"]);
+
+ 	if (sw_bool(pick["failed"])) {
++		if (c8) {
++			sw__push(res.errors, "C8 未找到空闲的策略优先级区间");
++			return res;
++		}
+ 		sw_logx("policy", "warn", sprintf("ip rule 优先级 %d-%d 及其后的 %d 个窗口均被占用，回退原基数 %d（可能与其它插件同优先级）",
+ 		                       prio_base, prio_base + 15, int(pick["tried"]), prio_base));
+ 	}
+@@ -937,6 +1099,9 @@ function sw_route_apply(m, status) {
+ 		plan[name] = entry;
+ 	}
+
++	if (c8)
++		return sw__route_c8_apply(plan, oldmap, path, res);
++
+ 	/* ---- ② 清理与计划不一致的历史记录（先清后建，避免表号复用被误清） ---- */
+ 	let old_names = sw__keys(oldmap);
+
+@@ -1346,49 +1511,41 @@ function sw_route_cleanup(applied) {
+ /* ------------------------------------------------------------------ conntrack */
+
+ /*
+- * sw_route_flush_conntrack(mark)
+- *   design 4.3：switch_mode=fast 时按 mark 清会话，失败回退全清。
+- *   mark 可为整数或 "0x11000"；为空/0 时直接全清。
++ * 只允许按线路标记及掩码删除。零匹配、命令失败或配置不明都不得扩大范围。
++ * conntrack 的输出可能包含会话明细，不能写入日志或返回给调用方。
+  */
+-function sw_route_flush_conntrack(mark) {
+-	let res = { ok: false, mode: null, errors: [] };
+-	let val = sw_hex(mark);
+-	let markstr = null;
+-
+-	if (val != null && val > 0)
+-		markstr = sw_hexstr(val);
+-
+-	if (markstr != null) {
+-		let r = sw_run("conntrack -D --mark " + markstr, 20);
++function sw_route_flush_conntrack(mark, mask, c8) {
++	let invalid = { ok: false, mode: "mark", errors: ["线路标记或掩码无效，已跳过清理"] };
++	if ((type(mark) != "int" && type(mark) != "string") ||
++	    (type(mask) != "int" && type(mask) != "string"))
++		return invalid;
+
+-		if (r["code"] == 0) {
+-			res["ok"] = true;
+-			res["mode"] = "mark";
+-
+-			sw_logx("balance", "info", "已清理 mark " + markstr + " 的会话");
+-
+-			return res;
+-		}
+-
+-		sw_logx("balance", "warn", sprintf("按 mark %s 清理会话失败(code %d)：%s，回退全清",
+-		                       markstr, r["code"], sw__trim(r["out"])));
+-	}
+-
+-	let r2 = sw_run("conntrack -F", 30);
+-
+-	if (r2["code"] == 0) {
+-		res["ok"] = true;
+-		res["mode"] = "all";
+-
+-		sw_logx("balance", "notice", "已全量清理 conntrack 会话");
+-
+-		return res;
++	let val = sw_hex(mark);
++	let bits = sw_hex(mask);
++	if (type(val) != "int" || type(bits) != "int" ||
++	    val <= 0 || val > 0xffffffff || bits <= 0 || bits > 0xffffffff)
++		return invalid;
++
++	/* sw__model_mask_covers 只检查低 31 位，单独检查最高位。 */
++	if ((val >= 0x80000000 && bits < 0x80000000) || !sw__model_mask_covers(bits, val))
++		return invalid;
++
++	if (sw_bool(c8) || bits == 0x1f000000) {
++		/* C8 仅接受 0x10000000 + i * 0x01000000。 */
++		if (bits != 0x1f000000 || val < 0x10000000)
++			return invalid;
++	} else {
++		/* 通用模式保留 16 个线路编号的位，另需一个非零的线路组标记。 */
++		if (!sw__model_mask_covers(bits, 0xf000) || sw__model_and(val, 0xf000) == val)
++			return invalid;
+ 	}
+
+-	let msg = sprintf("清理会话失败(code %d)：%s", r2["code"], sw__trim(r2["out"]));
++	let selector = sw_hexstr(val) + "/" + sw_hexstr(bits);
++	let r = null;
++	try { r = sw_run("conntrack -D --mark " + selector, 20); } catch (e) { r = null; }
+
+-	sw_logx("policy", "err", msg);
+-	sw__push(res["errors"], msg);
++	if (type(r) == "object" && type(r["code"]) == "int" && r["code"] == 0)
++		return { ok: true, mode: "mark", errors: [] };
+
+-	return res;
++	return { ok: false, mode: "mark", errors: ["未匹配会话或定向清理失败，未扩大清理范围"] };
+ }
+diff --git a/smartwan/files/usr/share/smartwan/txn.uc b/smartwan/files/usr/share/smartwan/txn.uc
+index 0ea28b025b7bdbeeaea630adf7aa674a2ce99288..012da647a351cb294613063c86e72862538fcc3e 100644
+--- a/smartwan/files/usr/share/smartwan/txn.uc
++++ b/smartwan/files/usr/share/smartwan/txn.uc
+@@ -35,6 +35,8 @@
+  *      本插件各线路的 fwmark。
+  *   ⑦ 任一环节（④⑤⑥）失败：sw_snap_restore(本次快照) + 尽力把外部多出来的路由表清掉
+  *      + 返回 { ok:false, errors }，并把过程写 syslog（tag=smartwan）。
++ *   C8 例外：快照失败即停止，路由统一核对后增删，校验通过才发布规则文件。
++ *   失败时只重放已改动的数据面，不调用会提交 UCI 和重载 dnsmasq 的通用恢复函数。
+  *
+  * 载入方式（design.md 6.2）：smartwand 在 snapshot.uc 之后用 include() 载入本文件，
+  * 顶层 function 即为全局函数。依赖 common.uc / snapshot.uc / route.uc / nft.uc 的导出。
+@@ -433,6 +435,140 @@ function sw__txn_stale(cur_applied, m) {
+ 	return stale;
+ }
+
++/* C8 的 dns_mode=off 由 dnsmasq 写聚合集合。只对照两个已经归一化的模型，
++ * 禁止在改名、同名改域名、地址族变化或集合前缀碰撞时带回旧地址。 */
++function sw__txn_c8_dns_keys(m) {
++	let keys_by_set = {};
++	if (type(m) != "object" || type(m.settings) != "object")
++		return keys_by_set;
++	let st = m.settings;
++	if (!sw_bool(st.c8_profile) || !sw_bool(st.enabled) ||
++	    type(st.dns) != "object" || st.dns.mode != "off")
++		return keys_by_set;
++	let policies = sw_model_policy_targets(m);
++	let ipv6 = sw_bool(st.ipv6);
++	let seen = {};
++	for (let i = 0; i < length(policies); i++) {
++		let p = policies[i];
++		if (type(p.domain) != "array" || length(p.domain) == 0)
++			continue;
++		let base = sdf_set_base(p.name);
++		if (seen[base]) {
++			keys_by_set[base + "_v4"] = null;
++			keys_by_set[base + "_v6"] = null;
++			continue;
++		}
++		seen[base] = true;
++		let domains = [];
++		for (let j = 0; j < length(p.domain); j++)
++			sw__push(domains, p.domain[j]);
++		let sig = p.name + "|" + p.family + "|" + (ipv6 ? "46" : "4") + "|" + join(",", sort(domains));
++		if (p.family == "ipv4" || p.family == "both")
++			keys_by_set[base + "_v4"] = sig;
++		if (ipv6 && (p.family == "ipv6" || p.family == "both"))
++			keys_by_set[base + "_v6"] = sig;
++	}
++	return keys_by_set;
++}
++
++function sw__txn_c8_dns_snapshot(prev, m, text) {
++	let before = sw__txn_c8_dns_keys(prev);
++	let after = sw__txn_c8_dns_keys(m);
++	let names = sw__nft_dns_setnames(text);
++	let keep = [];
++	for (let i = 0; i < length(names); i++) {
++		let k = names[i];
++		if (type(after[k]) == "string" && before[k] == after[k])
++			sw__push(keep, k);
++	}
++	return length(keep) > 0 ? sw__nft_dns_snapshot(keep) : {};
++}
++
++function sw__txn_c8_dns_restore(snap, res) {
++	if (type(snap) != "object")
++		return;
++	try {
++		let names = sw__keys(snap);
++		let count = 0;
++		for (let i = 0; i < length(names); i++)
++			count += length(snap[names[i]]);
++		if (count > 0 && sw__nft_dns_restore(snap) != count)
++			sw__push(res.warnings, "部分 dnsmasq 地址未恢复，等待客户端重新解析");
++	} catch (e) {
++		sw__push(res.warnings, "恢复 dnsmasq 集合失败，等待客户端重新解析");
++	}
++}
++
++/* 查询失败与确认表不存在是两种状态。 */
++function sw__txn_c8_table_present() {
++	let list = sw_run("nft list tables", 10);
++	if (type(list) != "object" || list.code != 0 || type(list.out) != "string")
++		return null;
++	let lines = sw__split(list.out, "\n");
++	for (let i = 0; i < length(lines); i++)
++		if (sw__trim(lines[i]) == "table inet smartwan")
++			return true;
++	return false;
++}
++
++/* 保留内核里的完整旧表（含 dnsmasq 实际填入的地址），避免读到过期的磁盘脚本。 */
++function sw__txn_c8_live_table() {
++	let exists = sw__txn_c8_table_present();
++	if (exists == null)
++		return null;
++	if (!exists)
++		return "";
++	let r = sw_run("nft list table inet smartwan", 20);
++	if (type(r) != "object" || r.code != 0 || !sw__txn_is_full(r.out))
++		return null;
++	return r.out;
++}
++
++/* 仅在路由阶段已成功提交后调用。已提交的候选记录来自本次返回值，
++ * 不能先用快照覆盖 applied.json 再拿它推断内核当前状态。 */
++function sw__txn_c8_undo(res, before, old_table) {
++	let failed = length(res.errors);
++	let prev = type(before) == "object" ? before : {};
++	let priority = type(prev.settings) == "object" ? prev.settings.rule_priority : 1000;
++	let path = sw_state_dir() + "/applied.json";
++	let undo = null;
++	try {
++		undo = sw__route_c8_apply(sw__route_records(before), sw__route_records(res.applied),
++			path, { applied: [], errors: [], rule_priority: priority });
++	} catch (e) { undo = null; }
++	if (type(undo) != "object" || type(undo.errors) != "array" || length(undo.errors) > 0) {
++		sw__push(res.errors, "C8 恢复旧路由失败，请检查线路规则和路由表");
++		if (type(undo) == "object" && type(undo.errors) == "array")
++			for (let i = 0; i < length(undo.errors); i++)
++				sw__push(res.errors, "恢复路由: " + undo.errors[i]);
++	}
++	else
++		res.applied = undo.applied;
++
++	/* nft -f 明确拒绝整批规则时旧表尚在。超时或中断时不能假定未提交。 */
++	if (res.nft.ok || res.nft.uncertain) {
++		let rb = sw__txn_pending_path() + ".rb";
++		let ok = false;
++		try {
++			let exists = sw__txn_c8_table_present();
++			if (exists != null) {
++				let script = length(old_table) ? sw__txn_prepare_text(old_table, exists) : "delete table inet smartwan\n";
++				ok = (!exists && !length(old_table)) || (sw__fs_write(rb, script) &&
++					sw__exec_quiet("nft -f " + sw__sh_quote(rb), 40));
++			}
++			sw__exec_quiet("rm -f " + sw__sh_quote(rb), 10);
++		} catch (e) { ok = false; }
++		if (!ok)
++			sw__push(res.errors, "C8 恢复原 nft 表失败，请检查数据面");
++	}
++	res.nft.ok = false;
++	res.route_ok = false;
++	res.rolled_back = (length(res.errors) == failed);
++	sw_logx("run", res.rolled_back ? "warn" : "err",
++		res.rolled_back ? "C8 事务失败，已恢复之前的数据面" : "C8 事务失败，未能完整恢复数据面");
++	return res;
++}
++
+ /* ------------------------------------------------------------------ 主入口 */
+
+ /*
+@@ -507,6 +643,11 @@ function sw_txn_apply(model, status, opts) {
+
+ 	let text = gen["prepared"];
+ 	let pend = sw__txn_pending_path();
++	let c8 = sw_bool(settings["c8_profile"]);
++	if (c8 && (text == null || gen.source == "file:" + sw__txn_ruleset_path())) {
++		sw__push(res.errors, "C8 无法生成本轮规则，保留现有数据面");
++		return res;
++	}
+
+ 	/* ---- ①b 变体挑选：逐个 nft -c 预检，取第一个能通过的变体 ---- */
+ 	if (text != null && type(gen["variants"]) == "array" && length(gen["variants"]) > 1) {
+@@ -566,6 +707,10 @@ function sw_txn_apply(model, status, opts) {
+
+ 		if (type(pc) != "object") {
+ 			res["precheck"] = { ran: true, ok: null, text: "nft -c 无法执行（nft 不可用？）" };
++			if (c8) {
++				sw__push(res.errors, res.precheck.text);
++				return res;
++			}
+ 			sw__push(res["warnings"], "无法执行 nft -c 预检，直接进入下发");
+ 		}
+ 		else if (pc["code"] != 0) {
+@@ -589,7 +734,7 @@ function sw_txn_apply(model, status, opts) {
+ 		sw__push(res["warnings"], "没有可预检的脚本：本次下发将直接交给 sw_nft_apply 生成并应用");
+ 	}
+
+-	/* ---- ③ 快照（失败不阻断下发，但要明确告警：没有快照就没有自动回滚） ---- */
++	/* ---- ③ 快照（通用模式失败告警，C8 模式失败即停） ---- */
+ 	let snap = null;
+
+ 	try { snap = sw_snap_take(reason); } catch (e) { snap = null; }
+@@ -615,22 +760,41 @@ function sw_txn_apply(model, status, opts) {
+ 	/* 记录下发前的 applied（回滚时要对比出"多出来的表号"） */
+ 	let applied_path = sw_state_dir() + "/applied.json";
+ 	let applied_before = sw_read_json(applied_path);
++	let old_table = null;
++	if (c8) {
++		if (!res.snapshot.ok || type(res.snapshot.id) != "string" || !length(res.snapshot.id)) {
++			sw__push(res.errors, "C8 缺少可用快照，未下发路由和 nft 规则");
++			return res;
++		}
++		try { old_table = sw__txn_c8_live_table(); } catch (e) { old_table = null; }
++		if (old_table == null || (applied_before != null && type(applied_before.ifaces) != "object")
++		    || (length(old_table) && applied_before == null)) {
++			sw__push(res.errors, "C8 无法确认原 nft 表或路由记录，停止下发");
++			return res;
++		}
++	}
++	let dns_snap = null;
++	if (c8 && reason == "state-change" && type(o.previous_model) == "object") {
++		try { dns_snap = sw__txn_c8_dns_snapshot(o.previous_model, m, text); }
++		catch (e) { sw__push(res.warnings, "无法保留 dnsmasq 集合，等待客户端重新解析"); }
++	}
+
+ 	/* ---- ③b 落定候选脚本 ---- */
+ 	/* 注意顺序：预检通过的脚本必须**在快照之后**才顶替 /var/run/smartwan/ruleset.nft。
+ 	   否则快照里存的就是"这次的新脚本"，回滚时会把新规则当旧规则灌回内核。 */
+-	if (text != null && res["precheck"]["ran"] == true && res["precheck"]["ok"] == true) {
++	if (!c8 && text != null && res["precheck"]["ran"] == true && res["precheck"]["ok"] == true) {
+ 		if (!sw__fs_rename(pend, sw__txn_ruleset_path())) {
+ 			sw__push(res["errors"], "无法把预检通过脚本替换为 " + sw__txn_ruleset_path());
+
+-			return sw__txn_fail(res, reason, applied_before, m);
++			return sw__txn_fail(res, reason, applied_before, m, dns_snap);
+ 		}
+ 	}
+
+ 	/* ---- ④ 路由：先清不再需要的旧表号，再幂等下发 ---- */
+ 	/* stale 用"下发前"的 applied.json 计算（快照里的 applied.json 与它等价，
+ 	   都是本次事务开始时的 dataplane 记录），避免把仍然有效的 rule/table 先删后建。 */
+-	let stale = sw__txn_stale(sw__txn_applied_map_list(applied_before), m);
++	/* C8 由 route.uc 同时预检新旧表，禁止在确认归属前清理旧表。 */
++	let stale = c8 ? [] : sw__txn_stale(sw__txn_applied_map_list(applied_before), m);
+
+ 	if (length(stale) > 0) {
+ 		try {
+@@ -652,24 +816,42 @@ function sw_txn_apply(model, status, opts) {
+ 	if (type(rres) != "object") {
+ 		sw__push(res["errors"], "路由下发失败：sw_route_apply 异常或返回空");
+
+-		return sw__txn_fail(res, reason, applied_before, m);
++		if (c8) {
++			sw__push(res.errors, "C8 路由提交状态未知，请检查路由表");
++			return res;
++		}
++		return sw__txn_fail(res, reason, applied_before, m, dns_snap);
+ 	}
+
++	if (c8 && (type(rres.applied) != "array" || type(rres.errors) != "array")) {
++		sw__push(res.errors, "C8 路由返回记录不完整，已停止 nft 下发");
++		return res;
++	}
+ 	res["applied"] = (type(rres["applied"]) == "array") ? rres["applied"] : [];
+
+ 	if (type(rres["errors"]) == "array") {
+ 		for (let i = 0; i < length(rres["errors"]); i++)
+ 			sw__push(res["errors"], "路由: " + rres["errors"][i]);
++		/* C8 路由阶段自行逆序撤销部分写入。不能据失败结果再推断所有权。 */
++		if (c8 && length(rres.errors) > 0)
++			return res;
+ 	}
+
+ 	/* ---- ⑤ nft 全量应用 ---- */
+ 	if (text != null) {
+ 		let r = null;
+
+-		try { r = sw_run("nft -f " + sw__sh_quote(sw__txn_ruleset_path()), 40); } catch (e) { r = null; }
++		try { r = sw_run("nft -f " + sw__sh_quote(c8 ? pend : sw__txn_ruleset_path()), 40); } catch (e) { r = null; }
+
+ 		if (type(r) == "object" && r["code"] == 0) {
+ 			res["nft"] = { ok: true, mode: "file", path: sw__txn_ruleset_path() };
++			sw__txn_c8_dns_restore(dns_snap, res);
++		}
++		else if (c8) {
++			/* 兼容变体已预检过。sw_nft_apply 会无条件恢复全部同名集合。 */
++			sw__push(res.errors, "C8 nft 规则下发失败");
++			res.nft.uncertain = (type(r) != "object" || r.code != 1);
++			return sw__txn_c8_undo(res, applied_before, old_table);
+ 		}
+ 		else {
+ 			sw__push(res["warnings"], "预检通过的脚本执行失败，改用 sw_nft_apply（含兼容变体重试）");
+@@ -690,7 +872,7 @@ function sw_txn_apply(model, status, opts) {
+ 	}
+
+ 	if (type(res["nft"]) != "object" || res["nft"]["ok"] != true)
+-		return sw__txn_fail(res, reason, applied_before, m);
++		return sw__txn_fail(res, reason, applied_before, m, dns_snap);
+
+ 	/* 规则顺序公告：本条路径（nft -f）不走 sw_nft_apply 的成功分支，得自己叫一声。
+ 	   sw__nft_announce_last() 内部按顺序签名去重，健康检查反复下发不会刷屏。 */
+@@ -699,7 +881,12 @@ function sw_txn_apply(model, status, opts) {
+ 	}
+
+ 	/* ---- ⑥ 校验 ---- */
+-	let ver = sw__txn_verify(m, res["applied"], settings, res);
++	let ver = null;
++	try { ver = sw__txn_verify(m, res["applied"], settings, res); } catch (e) { ver = null; }
++	if (type(ver) != "object" || type(ver.errors) != "array") {
++		sw__push(res.errors, "下发结果校验异常");
++		return c8 ? sw__txn_c8_undo(res, applied_before, old_table) : sw__txn_fail(res, reason, applied_before, m, dns_snap);
++	}
+
+ 	res["verify"] = { ran: ver["ran"], nft: ver["nft"], rule: ver["rule"] };
+
+@@ -707,7 +894,16 @@ function sw_txn_apply(model, status, opts) {
+ 		sw__push(res["errors"], ver["errors"][i]);
+
+ 	if (length(ver["errors"]) > 0)
+-		return sw__txn_fail(res, reason, applied_before, m);
++		return c8 ? sw__txn_c8_undo(res, applied_before, old_table) : sw__txn_fail(res, reason, applied_before, m, dns_snap);
++
++	if (c8) {
++		let published = false;
++		try { published = sw__fs_rename(pend, sw__txn_ruleset_path()); } catch (e) { published = false; }
++		if (!published) {
++			sw__push(res.errors, "C8 发布规则文件失败");
++			return sw__txn_c8_undo(res, applied_before, old_table);
++		}
++	}
+
+ 	/* ---- ⑦ 成功 ---- */
+ 	sw__exec_quiet("rm -f " + sw__sh_quote(sw__txn_pending_path()), 10);
+@@ -769,7 +965,7 @@ function sw__txn_apply_via_nft_uc(m, status, res) {
+  * 注意：只能回滚到本次事务开始时生成的快照（res.snapshot），不回滚到更早的快照，
+  * 否则会把用户更早的有效配置也冲掉。
+  */
+-function sw__txn_fail(res, reason, applied_before, m) {
++function sw__txn_fail(res, reason, applied_before, m, dns_snap) {
+ 	res["ok"] = false;
+
+ 	sw_logx("run", "err", sprintf("事务下发失败（%s）：%d 个错误，开始回滚", reason, length(res["errors"])));
+@@ -828,6 +1024,8 @@ function sw__txn_fail(res, reason, applied_before, m) {
+ 				if (type(fc) == "string" && sw__fs_write(rb_ruleset + ".rb", fc)) {
+ 					if (!sw__exec_quiet("nft -f " + sw__sh_quote(rb_ruleset + ".rb"), 40))
+ 						sw__push(res["warnings"], "回滚后重灌 nft 规则失败（下一次下发会重新生成）");
++					else
++						sw__txn_c8_dns_restore(dns_snap, res);
+
+ 					sw__exec_quiet("rm -f " + sw__sh_quote(rb_ruleset + ".rb"), 10);
+ 				}
+diff --git a/tests/test_contract.py b/tests/test_contract.py
+index 19da70b3b73f631bcb7231af5e8e05841c1d5155..c4e1d36c642403c74b339ba133a5b384f7ea7fb5 100644
+--- a/tests/test_contract.py
++++ b/tests/test_contract.py
+@@ -238,6 +238,19 @@ class TestNftInvariants(unittest.TestCase):
+         self.assertLess(idx_local, idx_ct_restore, "本机地址豁免必须在 ct mark 恢复之前")
+         self.assertLess(idx_nonmember, idx_ct_restore, "非成员设备豁免必须在 ct mark 恢复之前")
+
++    def test_balance_policy_stops_after_scheduler(self):
++        """优先级高的 balance 命中后，不能再执行后面的固定出口或默认调度。"""
++        start = self.code.index("function sw__nft_target_stmts(")
++        target = self.code[start:self.code.index("\n}", start)]
++        self.assertRegex(target, r'if \(ctx\["router"\]\) \{\s*'
++                                 r'sw__push\(stmts, "goto sched"\);\s*return stmts;\s*\}')
++        self.assertNotIn('"jump sched"', target)
++        self.assertIn('ctx["inline"]', target, "failover 仍应使用内联规则")
++
++        start = self.code.index("function sw__nft_chain_lines(")
++        chain = self.code[start:self.code.index("\n}", start)]
++        self.assertLess(chain.index("sw__nft_policy_lines("), chain.index('"jump sched"'))
++
+     def test_sched_incremental_does_not_redeclare_chain(self):
+         gen = re.search(r"function sw__nft_generate_sched.*?\n\}", self.code, re.S)
+         self.assertIsNotNone(gen, "找不到 sched 增量生成函数")
+@@ -321,6 +334,9 @@ class TestConfigDefaults(unittest.TestCase):
+             # 自建域名解析：默认 self = 自己解析域名并填集合，不再让 dnsmasq 写 FakeIP
+             "dns_mode": "self",
+         }
++        if self._get("c8_profile") == "1":
++            expect.update(enabled="0", ipv6="0", mark="0x10000000", mark_mask="0x1f000000",
++                          dns_mode="off", dns_line="none", proxy_line="none", proxy_line6="none")
+         for key, want in expect.items():
+             self.assertEqual(self._get(key), want, f"{key} 默认值应为 {want}")
+
+@@ -403,6 +419,11 @@ class TestSelfDNS(unittest.TestCase):
+         self.assertIn("th dport 53", body)
+
+     def test_config_defaults(self):
++        if re.search(r"^\s*option\s+c8_profile\s+'1'", self.cfg, re.M):
++            self.assertRegex(self.cfg, r"(?m)^\s*option\s+dns_mode\s+'off'")
++            self.assertRegex(self.cfg, r"(?m)^\s*option\s+dns_line\s+'none'")
++            self.assertNotRegex(self.cfg, r"(?m)^\s*list\s+dns_servers\s+")
++            return
+         for key, want in {
+             "dns_mode": "self",
+             "dns_refresh": "300",
