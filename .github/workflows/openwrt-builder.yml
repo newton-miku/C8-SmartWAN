@@ -39,7 +39,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - name: Check out private source
+      - name: Check out source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
@@ -48,6 +48,7 @@ jobs:
           DEBIAN_FRONTEND: noninteractive
         run: |
           test "${{ runner.environment }}" = github-hosted
+          echo "::notice title=Build runner::$(nproc) CPUs, $(awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo) MiB RAM"
           sudo mkdir /workdir
           sudo chown "$(id -u):$(id -g)" /workdir
           if [[ "${{ inputs.check_only }}" != true ]]; then
@@ -64,6 +65,11 @@ jobs:
       - name: Pin sources and validate C8 profile
         run: |
           bash ci/prepare.sh /workdir 2>&1 | tee /workdir/prepare.log
+          if grep -qx 'CONFIG_USE_LLVM_HOST=y' /workdir/resolved.config; then
+            echo "::notice title=eBPF compiler::Using host LLVM 18"
+          else
+            echo "::notice title=eBPF compiler::Building LLVM from source"
+          fi
       # Keep the original cache paths and prefix to seed a first optimized build.
       - name: Restore compiler and source caches
         id: cache
@@ -101,7 +107,7 @@ jobs:
           cd /workdir/firmware
           sha256sum -c --quiet SHA256SUMS
           du -h ./*.bin
-      - name: Save private build artifacts
+      - name: Save firmware and offline packages
         if: ${{ !inputs.check_only }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
