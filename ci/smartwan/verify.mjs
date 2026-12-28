@@ -92,7 +92,7 @@ const cursor = {foreach(pkg, type, cb) {
 assert.deepEqual([...lib.sw__model_fw_nets(cursor, true)], ['wan2', 'wan']);
 const ifaces = Object.values(config).filter(v => v.section === 'interface');
 for (const line of ifaces) {
-    assert.equal(line.track.length, 3);
+    assert.deepEqual(line.track, ['223.5.5.5', '119.29.29.29', '180.76.76.76']);
     assert.equal(line.quality_check, '1');
     assert.equal(line.flush_conntrack, '0');
     assert.equal(line.reliability, '2');

@@ -104,7 +104,7 @@ index d1e928fdba736d103a76f52d924f7bf3f76e6ead..741c832cc4192c9d76c41cac79c37574
 
  		return m.render();
 diff --git a/luci-app-smartwan/htdocs/luci-static/resources/view/smartwan/interfaces.js b/luci-app-smartwan/htdocs/luci-static/resources/view/smartwan/interfaces.js
-index ad78ac47c76fa8c020f60f624160fbece7063b08..fa66805696d97ec5cc547514b979e2a81471a455 100644
+index ad78ac47c76fa8c020f60f624160fbece7063b08..afeaf6d96c56b75ab11c068d728c7e0b9cc8be8f 100644
 --- a/luci-app-smartwan/htdocs/luci-static/resources/view/smartwan/interfaces.js
 +++ b/luci-app-smartwan/htdocs/luci-static/resources/view/smartwan/interfaces.js
 @@ -148,7 +148,14 @@ function ifaceIndex(name) {
@@ -140,7 +140,7 @@ index ad78ac47c76fa8c020f60f624160fbece7063b08..fa66805696d97ec5cc547514b979e2a8
 +				uci.set('smartwan', name, 'track_method', c8 ? 'icmp' : 'tcp');
  				uci.set('smartwan', name, 'track_port', '443');
 -				uci.set('smartwan', name, 'track', ['baidu.com', '163.com']);
-+				uci.set('smartwan', name, 'track', c8 ? ['223.5.5.5', '119.29.29.29', '114.114.114.114'] : ['baidu.com', '163.com']);
++				uci.set('smartwan', name, 'track', c8 ? ['223.5.5.5', '119.29.29.29', '180.76.76.76'] : ['baidu.com', '163.com']);
 
  				ui.hideModal();
 
@@ -260,7 +260,7 @@ index ad78ac47c76fa8c020f60f624160fbece7063b08..fa66805696d97ec5cc547514b979e2a8
 +				uci.set('smartwan', name, 'track_method', c8 ? 'icmp' : 'tcp');
  				uci.set('smartwan', name, 'track_port', '443');
 -				uci.set('smartwan', name, 'track', ['baidu.com', '163.com']);
-+				uci.set('smartwan', name, 'track', c8 ? ['223.5.5.5', '119.29.29.29', '114.114.114.114'] : ['baidu.com', '163.com']);
++				uci.set('smartwan', name, 'track', c8 ? ['223.5.5.5', '119.29.29.29', '180.76.76.76'] : ['baidu.com', '163.com']);
 
  				if (iface.label)
  					uci.set('smartwan', name, 'label', iface.label);
@@ -2118,7 +2118,7 @@ index 29109df687820b40fd378f9d8dbb07e62ba10ca6..74cfa77d1b65c4e571aa5439a4be128c
 
  	return sw__join(lines, "\n") + "\n";
 diff --git a/smartwan/files/usr/share/smartwan/route.uc b/smartwan/files/usr/share/smartwan/route.uc
-index b2ab5a5e0d8b9fb540843c4d8b7aaef392895d5d..06cecb220137bdfc123da72da93f9b7cf88c8ac7 100644
+index b2ab5a5e0d8b9fb540843c4d8b7aaef392895d5d..f9b9f2ca0af81e59261724d5aa78960dc4136b6e 100644
 --- a/smartwan/files/usr/share/smartwan/route.uc
 +++ b/smartwan/files/usr/share/smartwan/route.uc
 @@ -20,7 +20,7 @@
@@ -2130,7 +2130,7 @@ index b2ab5a5e0d8b9fb540843c4d8b7aaef392895d5d..06cecb220137bdfc123da72da93f9b7c
   *
   * applied 记录形状（同时也是 applied.json.ifaces 的值）：
   *   { name, network, index, mark:"0x10000", mask:"0xff0000", table:100, prio:100,
-@@ -518,6 +518,147 @@ function sw__route_records(applied) {
+@@ -518,6 +518,189 @@ function sw__route_records(applied) {
  	return map;
  }
 
@@ -2157,6 +2157,41 @@ index b2ab5a5e0d8b9fb540843c4d8b7aaef392895d5d..06cecb220137bdfc123da72da93f9b7c
 +		" proto 242" + (v.src == null ? "" : " src " + sw__norm_v4(v.src));
 +}
 +
++/* C8 的 ip-full 有时只报 Dump terminated。必须从完整的 IPv4 路由
++ * 清单验证目标表为空。-d 要求主表也带表号，-N 禁用本地表名映射。 */
++function sw__route_c8_table_empty(table) {
++	let dump = sw_run("ip -4 -N -d -j route show table all", 10);
++	if (type(dump) != "object" || type(dump.code) != "int" || dump.code != 0 || type(dump.out) != "string")
++		return false;
++	let text = trim(dump.out);
++	if (length(text) < 2 || substr(text, 0, 1) != "[" || substr(text, length(text) - 1, 1) != "]")
++		return false;
++	let rows = null;
++	try { rows = json(text); } catch (e) { return false; }
++	if (type(rows) != "array" || !length(rows))
++		return false;
++	let main_seen = false, local_seen = false;
++	for (let i = 0; i < length(rows); i++) {
++		let row = rows[i];
++		if (type(row) != "object" || type(row.dst) != "string")
++			return false;
++		let id = row.table;
++		if (type(id) == "string" && length(id) <= 10 && sw__is_digits(id) && substr(id, 0, 1) != "0")
++			id = int(id, 10);
++		if (type(id) != "int" || id < 1 || id > 0xffffffff || "" + id == "" + table)
++			return false;
++		if (row.dst != "default") {
++			let prefix = sw__parse_cidr(row.dst);
++			if (prefix == null || prefix.family != "v4" ||
++			    (row.dst != prefix.text && row.dst != prefix.addr + "/32"))
++				return false;
++		}
++		if (id == 254) main_seen = true;
++		if (id == 255) local_seen = true;
++	}
++	return main_seen && local_seen;
++}
++
 +/* 先对所有目标表做只读检查。已有记录也必须和内核一致，额外规则、
 + * 额外前缀、同表异主或无法读表均中止。空 FIB 表在 ip-full 下可能返回非零。 */
 +function sw__route_c8_check(table, old, rules) {
@@ -2176,10 +2211,17 @@ index b2ab5a5e0d8b9fb540843c4d8b7aaef392895d5d..06cecb220137bdfc123da72da93f9b7c
 +		}
 +	}
 +	let routes = sw_run("ip -4 -N -o route show table " + table, 10);
-+	if (type(routes) != "object" || type(routes.out) != "string")
++	if (type(routes) != "object" || type(routes.code) != "int" || type(routes.out) != "string")
 +		return null;
-+	if (routes.code != 0)
-+		return sw__contains(routes.out, "FIB table does not exist") ? found : null;
++	if (routes.code != 0) {
++		if (routes.code != 2)
++			return null;
++		let msg = trim(routes.out);
++		let absent = "Error: ipv4: FIB table does not exist.";
++		if (msg == absent || msg == absent + "\nDump terminated")
++			return found;
++		return (msg == "Dump terminated" && sw__route_c8_table_empty(table)) ? found : null;
++	}
 +	let line = join(" ", sw__split_ws(routes.out));
 +	if (length(line) == 0)
 +		return found;
@@ -2278,7 +2320,7 @@ index b2ab5a5e0d8b9fb540843c4d8b7aaef392895d5d..06cecb220137bdfc123da72da93f9b7c
  /* 清掉一条历史记录对应的 rule 与路由表（各地址族独立，失败忽略） */
  function sw__route_drop_record(rec, errors, removed) {
  	let table = int(rec["table"]);
-@@ -526,6 +667,21 @@ function sw__route_drop_record(rec, errors, removed) {
+@@ -526,6 +709,21 @@ function sw__route_drop_record(rec, errors, removed) {
  	let name = (type(rec["name"]) == "string") ? rec["name"] : "?";
  	let prio = int(rec["prio"]);
 
@@ -2300,7 +2342,7 @@ index b2ab5a5e0d8b9fb540843c4d8b7aaef392895d5d..06cecb220137bdfc123da72da93f9b7c
  	if (!(prio > 0))
  		prio = table;
 
-@@ -851,13 +1007,19 @@ function sw_route_apply(m, status) {
+@@ -851,13 +1049,19 @@ function sw_route_apply(m, status) {
 
  	/* 先回收本表段内的遗留规则，否则旧 mask 的规则会继续抢在计划前面命中；
  	   同时它必须在优先级扫描之前跑，否则本插件自己的老规则会被当成"别人占用"而让基数漂移 */
@@ -2321,7 +2363,7 @@ index b2ab5a5e0d8b9fb540843c4d8b7aaef392895d5d..06cecb220137bdfc123da72da93f9b7c
  		sw_logx("policy", "warn", sprintf("ip rule 优先级 %d-%d 及其后的 %d 个窗口均被占用，回退原基数 %d（可能与其它插件同优先级）",
  		                       prio_base, prio_base + 15, int(pick["tried"]), prio_base));
  	}
-@@ -937,6 +1099,9 @@ function sw_route_apply(m, status) {
+@@ -937,6 +1141,9 @@ function sw_route_apply(m, status) {
  		plan[name] = entry;
  	}
 
@@ -2331,7 +2373,7 @@ index b2ab5a5e0d8b9fb540843c4d8b7aaef392895d5d..06cecb220137bdfc123da72da93f9b7c
  	/* ---- ② 清理与计划不一致的历史记录（先清后建，避免表号复用被误清） ---- */
  	let old_names = sw__keys(oldmap);
 
-@@ -1346,49 +1511,41 @@ function sw_route_cleanup(applied) {
+@@ -1346,49 +1553,41 @@ function sw_route_cleanup(applied) {
  /* ------------------------------------------------------------------ conntrack */
 
  /*

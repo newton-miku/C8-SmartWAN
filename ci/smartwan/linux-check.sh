@@ -28,6 +28,7 @@ host/bin/ucode -c -o daemon.ucb "$bundle"
 test "$(tail -n1 "$bundle")" = 'd_main();'
 sed '$d' "$bundle" > test.uc
 cat "$here/native.uc" >> test.uc
+cat "$here/health-native.uc" >> test.uc
 nft --version
 ip -V
 sudo --preserve-env=GITHUB_ACTIONS,RUNNER_OS unshare --net -- bash -eu <<'NET'

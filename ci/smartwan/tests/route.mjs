@@ -11,6 +11,7 @@ const root = join(process.argv[2] || '.', 'smartwan/files/usr/share/smartwan');
 const plain = obj => JSON.parse(JSON.stringify(obj));
 const mutations = [];
 let store, routes, rules, fail, writeOK, extra, invalidRead, miss, probe;
+let missingReply, allReply, allReads;
 const reset = () => {
     store = null;
     routes = new Map();
@@ -22,12 +23,15 @@ const reset = () => {
     writeOK = true;
     miss = false;
     probe = {};
+    missingReply = null;
+    allReply = null;
+    allReads = 0;
 };
 const h = vm.createContext({
     type: v => Array.isArray(v) ? 'array' : v == null ? 'null' : typeof v === 'boolean' ? 'bool' :
         Number.isInteger(v) ? 'int' : typeof v,
     sw_hex: Number, sw_hexstr: v => '0x' + v.toString(16), sw_bool: Boolean,
-    int: v => +v, length: v => v.length, substr: (s,i,n) => s.substr(i,n), sprintf: format,
+    int: v => +v, json: JSON.parse, length: v => v.length, substr: (s,i,n) => s.substr(i,n), sprintf: format,
     join: (s,a) => a.join(s), split: (v,sep) => v.split(sep), trim: s => s.trim(),
     sw__trim: s => s.trim(), sw__lc: s => s.toLowerCase(), sw__contains: (s,t) => s.includes(t),
     sw__split: (s,sep) => s.split(sep), sw__index_of: (s,t)=>s.indexOf(t), sw__is_digits: s => /^\d+$/.test(s),
@@ -45,9 +49,14 @@ const h = vm.createContext({
                 '3000:\tfrom all fwmark 0x7/0xff lookup 111', ...rules.values(),extra];
             return {code:0,out:out.join('\n')};
         }
+        if (cmd==='ip -4 -N -d -j route show table all') {
+            allReads++;
+            return allReply;
+        }
         const query = cmd.match(/^ip -4 -N -o route show table (\d+)$/);
         if (query) {
             if (probe[query[1]]) return {code:0,out:probe[query[1]]};
+            if (missingReply && !routes.has(query[1])) return missingReply;
             if (miss && !routes.has(query[1])) return {code:2,out:'Error: ipv4: FIB table does not exist.\nDump terminated\n'};
             return {code:0,out:routes.get(query[1])||''};
         }
@@ -72,9 +81,9 @@ const h = vm.createContext({
     },
 });
 for (const [mod,names] of Object.entries({
-    common:'sw__split_ws sw__exec_quiet sw__exec_ok',
+    common:'sw__split_ws sw__exec_quiet sw__exec_ok sw__parse_cidr',
     route:'sw__route_rule_is_ours sw__route_prio_collect sw__route_prio_scan sw__route_prio_pick sw__route_l3 '+
-        'sw__route_records sw__route_c8_owned sw__route_c8_spec sw__route_c8_check sw__route_c8_apply '+
+        'sw__route_records sw__route_c8_owned sw__route_c8_spec sw__route_c8_table_empty sw__route_c8_check sw__route_c8_apply '+
         'sw__route_drop_record sw__route_drop_proxy_rules sw__route_drop_policy_rules sw_route_apply sw_route_cleanup'
 })) {
     const src = readFileSync(join(root,mod+'.uc'),'utf8').replaceAll('\r\n','\n');
@@ -96,10 +105,72 @@ const status = {
 const apply = (s=status,base=100) => h.sw_route_apply(model(base),s);
 const pass = r => assert.deepEqual(plain(r.errors),[]);
 const reject = r => assert.ok(r.errors.length>0);
+
+// On C8 ip-full 6.18 may omit the missing-FIB diagnostic. A generic dump
+// failure alone must never count as an empty table.
+const terminated = {code:2, out:'  Dump terminated\n'};
+const main = {table:'254',dst:'default'};
+const local = {table:'255',dst:'127.0.0.1'};
+const snapshot = [main,local,{table:'52',dst:'100.64.0.0/10'},{table:254,dst:'192.0.2.2/32'}];
+const dump = rows => ({code:0,out:JSON.stringify(rows)+'\n'});
+const simulate = (reply, missing=terminated) => {
+    reset();
+    missingReply = missing;
+    allReply = reply;
+};
+const blocked = expectedReads => {
+    reject(apply());
+    assert.equal(allReads,expectedReads);
+    assert.equal(mutations.length,0);
+    assert.equal(store,null);
+};
+simulate(dump(snapshot));
+pass(apply());
+assert.equal(allReads,2);
+assert.equal(mutations.length,4);
+mutations.length=0;
+pass(apply());
+assert.equal(mutations.length,0);
+assert.equal(allReads,2);
+for (const missing of [
+    {code:1,out:'Dump terminated'}, {code:124,out:'Dump terminated'}, {code:'2',out:'Dump terminated'},
+    {code:2,out:'network error\nDump terminated'}, {code:2,out:'Dump terminated\nother error'},
+    {code:2,out:'Error: ipv4: FIB table does not exist.\nother error'}, {code:2,out:''}
+]) {
+    simulate(dump(snapshot),missing);
+    blocked(0);
+}
+for (const reply of [
+    null, {}, {out:'[]'}, {code:0,out:null}, {code:0,out:''}, {code:0,out:'[{]'},
+    {code:1,out:dump(snapshot).out}, {code:'0',out:dump(snapshot).out},
+    {code:0,out:dump(snapshot).out+'Dump terminated'}, {code:0,out:'error\n'+dump(snapshot).out},
+    dump({}), dump([]), dump([local]), dump([main]), dump([...snapshot,null]),
+    dump([...snapshot,{table:100,dst:'default'}]), dump([...snapshot,{table:'100',dst:'203.0.113.42'}]),
+    dump([...snapshot,{dst:'default'}]), dump([...snapshot,{table:'254'}]),
+    ...[0, -1, 0x100000000, 7.5, false, {}, null, '', '01', '0100', '0xff', '1e2', 'main', '255 ']
+        .map(table => dump([...snapshot,{table,dst:'default'}])),
+    ...[null, false, 12, '', ' default', '::1', '192.0.2.256', '192.0.2.0/33', '203.0.113.1/xy']
+        .map(dst => dump([...snapshot,{table:254,dst}]))
+]) {
+    simulate(reply);
+    blocked(1);
+}
+simulate(dump([...snapshot,{table:'101',dst:'203.0.113.0/24'}]));
+blocked(2);
+simulate(dump(snapshot));
+extra='1200:\tfrom all lookup 100';
+blocked(0);
+for (const base of [0,52,253,254,255]) {
+    simulate(dump(snapshot));
+    reject(apply(status,base));
+    assert.equal(allReads,0);
+    assert.equal(mutations.length,0);
+}
 reset();
 miss=true;
 const first=apply();
 pass(first);
+assert.equal(allReads,0);
 assert.equal(first.applied.length,2);
 assert.equal(first.rule_priority,1050);
 assert.equal(mutations.length,4);

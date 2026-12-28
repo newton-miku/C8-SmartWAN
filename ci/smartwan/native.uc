@@ -28,6 +28,29 @@ let fixture_states = {
     wan2: { dev:"fake0", gw4:"198.51.100.1", src4:"198.51.100.2", state:"online" },
     wan: { dev:"fake1", gw4:"192.0.2.1", src4:"192.0.2.2", state:"online" }
 };
+// Replay the C8 ip-full diagnostic even on runners with a different iproute2.
+let saved_run = sw_run;
+let route_rows = [
+    { table: "52", dst: "100.64.0.0/10" },
+    { table: "254", dst: "default" },
+    { table: "255", dst: "127.0.0.1" }
+];
+sw_run = function(cmd, timeout) {
+    if (cmd == "ip -4 -N -o route show table 100")
+        return { code: 2, out: "Dump terminated\n" };
+    if (cmd == "ip -4 -N -d -j route show table all")
+        return { code: 0, out: sprintf("%J", route_rows) };
+    die("Unexpected route probe: " + cmd);
+};
+let absent_route = sw__route_c8_check("100", null, []);
+if (absent_route == null || absent_route.rule || absent_route.route)
+    die("C8 empty table check failed");
+for (let id in [100, "100", "main", null]) {
+    route_rows[3] = { table: id, dst: "198.51.100.0/24" };
+    if (sw__route_c8_check("100", null, []) != null)
+        die("Accepted occupied or indeterminate C8 table");
+}
+sw_run = saved_run;
 let record = null;
 // Persist across calls as JSON without writing to the runner's /var/run.
 sw_read_json = function(path) { return record == null ? null : json(record); };
